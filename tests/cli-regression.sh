@@ -1530,7 +1530,7 @@ test_claude_adapter() {
   mkdir -p "$repo"
   printf '# Notes for Claude\n\nKeep this line.\n' > "$repo/CLAUDE.md"
   setup_repo "$repo"
-  if [ -f "$repo/.claude/skills/flow-start/SKILL.md" ] && grep -q '^tools: Read, Grep, Glob, Bash$' "$repo/.claude/agents/workflow-reviewer.md"; then
+  if [ -f "$repo/.claude/skills/flow-start/SKILL.md" ] && grep -q '^tools: Read, Grep, Glob, Bash$' "$repo/.claude/agents/oracle.md"; then
     pass "existing CLAUDE.md turns on .claude skills and agents with Claude tool names"
   else
     fail "existing CLAUDE.md should install .claude skills and agents"
@@ -1626,7 +1626,13 @@ EOF
   rm -f "$repo/.workflow/tasks/core/02-bad.md"; git -C "$repo" add -A
   local no_python="$TMPDIR/hook_no_python" tool
   mkdir -p "$no_python"
-  for tool in git bash dirname; do ln -s "$(command -v "$tool")" "$no_python/$tool"; done
+  for tool in git bash dirname; do
+    # dirname is a shell builtin on newer bash, so command -v cannot resolve
+    # it to an executable; fall back to the coreutils binary.
+    local tool_path; tool_path="$(command -v "$tool")"
+    [ -x "$tool_path" ] || tool_path="/usr/bin/$tool"
+    ln -s "$tool_path" "$no_python/$tool"
+  done
   status=0
   (cd "$repo" && PATH="$no_python" bash "$cli" validate --no-color >/dev/null 2>&1) || status=$?
   if [ "$status" -ge 2 ]; then pass "validate errors when Python is missing"; else fail "missing Python should return an error exit, got $status"; fi
@@ -2386,8 +2392,11 @@ EOF
     err="$(cat "$nudge_err")"; rm -f "$nudge_err"
     own_status=0
     (cd "$repo" && ./.workflow/bin/workflow $cmd >/dev/null 2>&1) || own_status=$?
-    if [[ "$err" == *"$nudge"* ]] && [[ "$out" != *"project workflow is"* ]] &&
-       [ "$status" -eq "$own_status" ]; then
+    # validate/next also carry the drift line in their normal output (C8);
+    # the other commands keep it stderr-only.
+    case "$cmd" in next*|validate*) drift_in_out=1 ;; *) drift_in_out=0 ;; esac
+    if [[ "$err" == *"$nudge"* ]] && [ "$status" -eq "$own_status" ] &&
+       { [ "$drift_in_out" = 1 ] || [[ "$out" != *"project workflow is"* ]]; }; then
       pass "workflow $cmd nudges an older project on stderr and keeps the exit code ($status)"
     else
       fail "workflow $cmd should nudge on stderr only (exit $status, own copy $own_status): err=$err"
@@ -2758,6 +2767,254 @@ EOF
 }
 
 
+
+# --- 2.13: local docs mode ---
+test_local_docs_mode() {
+  local repo="$TMPDIR/repo_localdocs"
+  mkdir -p "$repo"
+  git -C "$repo" init -q
+  git -C "$repo" config user.email "test@example.com"
+  git -C "$repo" config user.name "Test User"
+  echo root > "$repo/README.md"
+  git -C "$repo" add README.md
+  git -C "$repo" commit -q -m initial
+  (cd "$repo" && "$WORKFLOW" init --no-hook --local-docs >/dev/null 2>&1)
+  portable_sed 's/<[^>]*>/placeholder/g' "$repo/.workflow/standards.md"
+
+  if grep -q '^Docs: local' "$repo/.workflow/standards.md"; then
+    pass "init --local-docs writes Docs: local into standards.md"
+  else
+    fail "standards.md should carry Docs: local"
+  fi
+  if grep -qxF '/*' "$repo/.workflow/.gitignore" && grep -qxF '!/bin/' "$repo/.workflow/.gitignore"; then
+    pass "local mode .workflow/.gitignore is an allowlist"
+  else
+    fail "allowlist gitignore missing"
+  fi
+
+  git -C "$repo" add -A 2>/dev/null
+  if git -C "$repo" ls-files --cached -- .workflow/bin/workflow | grep -q .; then
+    pass "shared CLI files are staged in local mode"
+  else
+    fail ".workflow/bin should be trackable in local mode"
+  fi
+  mkdir -p "$repo/.workflow/tasks/core" "$repo/.workflow/specs"
+  cat > "$repo/.workflow/specs/core.md" <<EOF
+# Spec: core
+
+**Status:** proposed
+EOF
+  cat > "$repo/.workflow/tasks/core/01-one.md" <<EOF
+# 01: One
+
+**Effort:** core
+**Blocked by:** None
+**Check:** echo ok
+EOF
+  git -C "$repo" add -A 2>/dev/null
+  if git -C "$repo" ls-files --cached -- .workflow/tasks .workflow/specs | grep -q .; then
+    fail "docs set should be ignored in local mode"
+  else
+    pass "specs and tasks stay untracked in local mode"
+  fi
+  git -C "$repo" commit -qm "shared" >/dev/null 2>&1
+
+  local out
+  out="$(cd "$repo" && "$WORKFLOW" next --no-color 2>/dev/null)"
+  if [[ "$out" == *"core/01"* ]]; then
+    pass "next reads the disk queue in local mode"
+  else
+    fail "next should list core/01 in local mode: $out"
+  fi
+
+  local wt="$TMPDIR/repo_localdocs_wt"
+  git -C "$repo" worktree add -q -b core/01-one "$wt" 2>/dev/null
+  out="$(cd "$wt" && "$WORKFLOW" next --no-color 2>/dev/null)"
+  if [[ "$out" == *"core/01"* ]] && [ -L "$wt/.workflow/tasks" ]; then
+    pass "linked worktree symlinks the main checkout's docs and sees one queue"
+  else
+    fail "worktree should share docs (out=$out)"
+  fi
+
+  (cd "$wt" && "$WORKFLOW" task start core/01 >/dev/null 2>&1)
+  if grep -q 'Status' "$repo/.workflow/tasks/core/01-one.md" 2>/dev/null; then
+    pass "task start in a worktree edits the main checkout's docs"
+  else
+    fail "task start in worktree should edit shared docs"
+  fi
+
+  mkdir -p "$repo/.workflow/done/core"
+  cat > "$repo/.workflow/done/core/99-manual.md" <<EOF
+# 99: Manual
+
+**Effort:** core
+**Blocked by:** None
+**Check:** echo ok
+
+- [x] done
+EOF
+  if (cd "$repo" && "$WORKFLOW" validate --no-color >/dev/null 2>&1); then
+    fail "manual done/ entry without ledger should error"
+  else
+    pass "validate errors on a manual done/ entry missing from the ledger"
+  fi
+  rm -f "$repo/.workflow/done/core/99-manual.md"
+
+  cat > "$repo/.workflow/tasks/core/01-one.md" <<EOF
+# 01: One
+
+**Effort:** core
+**Blocked by:** None
+**Check:** echo ok
+**Status:** active
+**Base commit:** $(git -C "$repo" rev-parse HEAD)
+
+- [x] done
+
+## Progress
+
+Check after: ok
+Review: pass (base $(git -C "$repo" rev-parse --short HEAD), reviewer oracle)
+EOF
+  out="$(cd "$wt" && "$WORKFLOW" task archive core/01 2>&1)"
+  if [ -f "$repo/.workflow/done/core/01-one.md" ] && [ -f "$repo/.workflow/done/.ledger" ]; then
+    pass "task archive works from the worktree and records the ledger"
+  else
+    fail "archive in local mode should move the task and write the ledger: $out"
+  fi
+  if (cd "$repo" && "$WORKFLOW" validate --no-color >/dev/null 2>&1); then
+    pass "validate passes for a ledgered archive"
+  else
+    fail "ledgered archive should not error"
+  fi
+
+  echo task-work > "$wt/work.txt"
+  git -C "$wt" add -A 2>/dev/null
+  git -C "$wt" commit -qm "task work" 2>/dev/null || true
+  git -C "$repo" branch -M main 2>/dev/null || git -C "$repo" branch -M master
+  land_status=0
+  out="$(cd "$repo" && "$WORKFLOW" task land core/01 2>&1)" || land_status=$?
+  if [ "$land_status" -eq 0 ] && [[ "$out" == *"Landed task core/01"* ]]; then
+    pass "task land lands in local mode from the main checkout"
+  else
+    fail "task land in local mode failed ($land_status): $out"
+  fi
+  git -C "$repo" worktree remove --force "$wt" 2>/dev/null || true
+
+  printf '.workflow/\n.agents/\n' >> "$repo/.gitignore"
+  out="$(cd "$repo" && "$WORKFLOW" doctor 2>&1 || true)"
+  if [[ "$out" == *"ignored by git"* ]]; then
+    pass "doctor flags shared files ignored by the root .gitignore"
+  else
+    fail "doctor should flag ignored shared files: $out"
+  fi
+  rm -f "$repo/.gitignore"
+
+  git -C "$repo" add -f ".workflow/specs/core.md" >/dev/null 2>&1
+  out="$(cd "$repo" && "$WORKFLOW" doctor 2>&1 || true)"
+  if [[ "$out" == *"local docs are tracked"* ]]; then
+    pass "doctor flags tracked local docs in local mode"
+  else
+    fail "doctor should flag tracked local docs: $out"
+  fi
+  git -C "$repo" rm -qf --cached ".workflow/specs/core.md" >/dev/null 2>&1 || true
+
+  local repo2="$TMPDIR/repo_localdocs_switch"
+  setup_repo "$repo2"
+  mkdir -p "$repo2/.workflow/done/core"
+  cat > "$repo2/.workflow/done/core/01-old.md" <<EOF
+# 01: Old
+
+**Effort:** core
+**Blocked by:** None
+**Check:** echo ok
+
+- [x] done
+
+## Progress
+
+Check after: ok
+EOF
+  git -C "$repo2" add -A >/dev/null 2>&1
+  git -C "$repo2" commit -qm "old archive" >/dev/null 2>&1
+  (cd "$repo2" && "$WORKFLOW" update --local-docs >/dev/null 2>&1)
+  if [ -f "$repo2/.workflow/done/.ledger" ] && grep -q 'done/core/01-old.md' "$repo2/.workflow/done/.ledger"; then
+    pass "switching to local mode seeds the ledger with existing archives"
+  else
+    fail "ledger should be seeded on switch"
+  fi
+  if (cd "$repo2" && "$WORKFLOW" validate --no-color >/dev/null 2>&1); then
+    pass "grandfathered archives stay silent after the switch"
+  else
+    fail "seeded archives should not error"
+  fi
+}
+
+
+# --- 2.13: task land aborts a failed merge and leaves the target clean ---
+test_land_merge_abort() {
+  local repo="$TMPDIR/repo_land_abort" out status
+  setup_repo "$repo"
+  git -C "$repo" branch -M main 2>/dev/null || git -C "$repo" branch -M master
+  local main_name; main_name="$(git -C "$repo" branch --show-current)"
+  mkdir -p "$repo/.workflow/specs" "$repo/.workflow/tasks/core"
+  cat > "$repo/.workflow/specs/core.md" <<EOF
+# Spec: core
+
+**Status:** in progress
+EOF
+  cat > "$repo/.workflow/tasks/core/01-x.md" <<EOF
+# 01: X
+
+**Effort:** core
+**Blocked by:** None
+**Check:** echo ok
+**Status:** active
+**Base commit:** $(git -C "$repo" rev-parse HEAD)
+
+- [x] done
+
+## Progress
+
+Check after: ok
+Review: pass (base $(git -C "$repo" rev-parse --short HEAD), reviewer oracle)
+EOF
+  echo base > "$repo/shared.txt"
+  git -C "$repo" add -A >/dev/null 2>&1
+  git -C "$repo" commit -qm "base" >/dev/null 2>&1
+  # Task branch: adds a generated file and archives the task.
+  git -C "$repo" checkout -qb core/01-x 2>/dev/null
+  echo generated > "$repo/output.bin"
+  git -C "$repo" add -A >/dev/null 2>&1
+  git -C "$repo" commit -qm "task work" >/dev/null 2>&1
+  (cd "$repo" && "$WORKFLOW" task archive core/01 >/dev/null 2>&1)
+  git -C "$repo" add -A >/dev/null 2>&1
+  git -C "$repo" commit -qm "archive" >/dev/null 2>&1
+  # A merge that must be signed with a key that does not exist fails after the
+  # merge starts - the half-merged MERGE_HEAD state the contract describes.
+  git -C "$repo" checkout -q "$main_name" 2>/dev/null
+  git -C "$repo" config commit.gpgsign true
+  git -C "$repo" config user.signingkey DEADBEEFNONEXIST
+  # main must be an ancestor of the task branch for land to attempt the merge.
+  git -C "$repo" checkout -q core/01-x 2>/dev/null
+  git -C "$repo" -c commit.gpgsign=false merge -q "$main_name" -m "merge main" >/dev/null 2>&1 || true
+  git -C "$repo" checkout -q "$main_name" 2>/dev/null
+  status=0
+  out="$(cd "$repo" && "$WORKFLOW" task land core/01 2>&1)" || status=$?
+  if [ "$status" -ne 0 ] && [[ "$out" == *"aborted"* ]] && [ ! -e "$repo/.git/MERGE_HEAD" ]; then
+    pass "land aborts a failed merge, target left clean, guidance printed"
+  else
+    fail "land should abort and clean the target ($status): $out $(ls "$repo/.git/MERGE_HEAD" 2>&1)"
+  fi
+  if [[ "$out" == *"rerun Check"* ]]; then
+    pass "land failure says to merge the target into the task branch and rerun Check"
+  else
+    fail "land failure should name the path forward: $out"
+  fi
+  git -C "$repo" merge --abort 2>/dev/null || true
+  rm -f "$repo/output.bin"
+}
+
 test_draft_placeholder_accepted
 test_invalid_concrete_sha_rejected
 test_invalid_dependencies_rejected
@@ -2810,6 +3067,8 @@ test_doctor_path_toolkit_newer
 test_global_c_and_no_color
 test_managed_log_headers
 test_task_land_cli
+test_local_docs_mode
+test_land_merge_abort
 
 printf '\nResults: %d passed, %d failed\n' "$passed" "$failed"
 [ "$failed" -eq 0 ]

@@ -25,7 +25,7 @@
 # need no checkout of this toolkit and nothing on PATH.
 set -euo pipefail
 
-VERSION="2.12.0"
+VERSION="2.13.0"
 BIN_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 KIT="$(cd "$BIN_DIR/.." && pwd)"
 
@@ -895,7 +895,6 @@ claude_agent() {
     { print }
   ' "$1"
 }
-
 # install_agents ROOT FORCE [claude] - review agents into .agents/agents, or into
 # .claude/agents with Claude Code tool names.
 install_agents() {
@@ -1183,35 +1182,135 @@ remove_gitattributes() {
 
 # The project-local .gitignore for .workflow/ (CONVENTIONS §2). It is generated
 # here rather than shipped as a template file: npm strips .gitignore files from
-# published tarballs.
+# published tarballs. In Docs: local mode the docs set is ignored wholesale
+# through an allowlist: everything under .workflow/ is local except the shared
+# set, so agent litter never reaches git either.
 workflow_gitignore_content() {
-  cat <<'EOF'
+  local mode="${1:-tracked}"
+  if [ "$mode" = "local" ]; then
+    cat <<'EOF'
+# workflow: Docs is local, so everything here is local except the shared set.
+# New files agents drop here are local automatically.
+/*
+!/bin/
+!/CONVENTIONS.md
+!/STYLE.md
+!/standards.md
+!.gitignore
+!.workflow-version
+!.*.workflow-managed
+EOF
+  else
+    cat <<'EOF'
 # workflow: local-only state
 worktrees/
 HANDOFF.md
 EOF
+  fi
 }
 
-# ensure_workflow_gitignore ROOT - create .workflow/.gitignore, or append the
-# patterns a hand-edited one is missing. Project-local state, not a managed file.
-ensure_workflow_gitignore() {
-  local root="$1" file="$1/.workflow/.gitignore" pattern added=0
+# Read the Docs mode from .workflow/standards.md: absent or empty means tracked.
+standards_docs_mode() {
+  local root="$1" line
+  [ -f "$root/.workflow/standards.md" ] || { printf 'tracked\n'; return 0; }
+  line="$(sed -n 's/^[ \t]*Docs[ \t]*:[ \t]*//p' "$root/.workflow/standards.md" | head -1 | tr -d '\r' | sed 's/[ \t]*$//')"
+  case "$line" in
+    local) printf 'local\n' ;;
+    *) printf 'tracked\n' ;;
+  esac
+}
+
+# Write or replace the `Docs:` line of standards.md under
+# `## Branches and landing` (or append the section when missing).
+write_docs_line() {
+  local root="$1" mode="$2" file="$1/.workflow/standards.md"
+  [ -f "$file" ] || return 0
   assert_symlink_safety "$root" "$file"
-  if [ ! -f "$file" ]; then
-    workflow_gitignore_content > "$file"
-    ok ".workflow/.gitignore (ignores worktrees/ and HANDOFF.md)"
+  if grep -q '^[ \t]*Docs[ \t]*:' "$file"; then
+    local tmp; tmp="$(wf_mktemp)"
+    sed 's/^[ \t]*Docs[ \t]*:.*/Docs: '"$mode"'/' "$file" > "$tmp" && cat "$tmp" > "$file"
+    rm -f "$tmp"
+    ok "standards.md (Docs: $mode)"
     return 0
   fi
-  for pattern in 'worktrees/' 'HANDOFF.md'; do
-    if grep -qxF "$pattern" "$file"; then continue; fi
-    if [ -s "$file" ] && [ -n "$(tail -c 1 "$file")" ]; then printf '\n' >> "$file"; fi
-    printf '%s\n' "$pattern" >> "$file"
-    added=$((added + 1))
-  done
+  # Insert after the Worktrees line when there is one, else at the end of the
+  # Branches and landing section, else append the section.
+  if grep -q '^Worktrees:' "$file"; then
+    local tmp; tmp="$(wf_mktemp)"
+    awk -v mode="$mode" '
+      /^Worktrees:/ && !done { print; print "Docs: " mode; done = 1; next }
+      { print }
+    ' "$file" > "$tmp" && cat "$tmp" > "$file"
+    rm -f "$tmp"
+    ok "standards.md (Docs: $mode)"
+    return 0
+  fi
+  if grep -q '^## Branches and landing' "$file"; then
+    local tmp; tmp="$(wf_mktemp)"
+    awk -v mode="$mode" '
+      /^## Branches and landing/ { insec = 1 }
+      /^## / && !/^## Branches and landing/ && insec && !done {
+        print "Docs: " mode; print ""; done = 1; insec = 0
+      }
+      { print }
+      END { if (insec && !done) print "Docs: " mode }
+    ' "$file" > "$tmp" && cat "$tmp" > "$file"
+    rm -f "$tmp"
+    ok "standards.md (Docs: $mode)"
+    return 0
+  fi
+  printf '\n## Branches and landing\n\nDocs: %s\n' "$mode" >> "$file"
+  ok "standards.md (Docs: $mode)"
+}
+
+# ensure_workflow_gitignore ROOT [MODE] - create .workflow/.gitignore for the
+# mode, or update a generated one. A hand-edited file only gains missing
+# patterns for its mode; the contents never lose user entries.
+ensure_workflow_gitignore() {
+  local root="$1" mode="${2:-tracked}" file="$1/.workflow/.gitignore" pattern added=0
+  assert_symlink_safety "$root" "$file"
+  if [ ! -f "$file" ]; then
+    workflow_gitignore_content "$mode" > "$file"
+    if [ "$mode" = "local" ]; then
+      ok ".workflow/.gitignore (allowlist: docs stay local, shared set tracked)"
+    else
+      ok ".workflow/.gitignore (ignores worktrees/ and HANDOFF.md)"
+    fi
+    return 0
+  fi
+  # A generated file (either mode) is rewritten in full when the mode
+  # changes; a file with user edits only gains the missing patterns.
+  local current
+  current="$(cat "$file")"
+  if [ "$current" = "$(workflow_gitignore_content tracked)" ] || \
+     [ "$current" = "$(workflow_gitignore_content local)" ]; then
+    if [ "$current" != "$(workflow_gitignore_content "$mode")" ]; then
+      workflow_gitignore_content "$mode" > "$file"
+      ok ".workflow/.gitignore (rewritten for Docs: $mode)"
+    else
+      skip ".workflow/.gitignore (already matches Docs: $mode)"
+    fi
+    return 0
+  fi
+  if [ "$mode" = "local" ]; then
+    for pattern in '/*' '!/bin/' '!/CONVENTIONS.md' '!/STYLE.md' '!/standards.md' '!.gitignore' '!.workflow-version' '!.*.workflow-managed'; do
+      if grep -qxF "$pattern" "$file"; then continue; fi
+      if [ -s "$file" ] && [ -n "$(tail -c 1 "$file")" ]; then printf '\n' >> "$file"; fi
+      printf '%s\n' "$pattern" >> "$file"
+      added=$((added + 1))
+    done
+  else
+    for pattern in 'worktrees/' 'HANDOFF.md'; do
+      if grep -qxF "$pattern" "$file"; then continue; fi
+      if [ -s "$file" ] && [ -n "$(tail -c 1 "$file")" ]; then printf '\n' >> "$file"; fi
+      printf '%s\n' "$pattern" >> "$file"
+      added=$((added + 1))
+    done
+  fi
   if [ "$added" -gt 0 ]; then
     ok ".workflow/.gitignore (added $added missing pattern(s))"
   else
-    skip ".workflow/.gitignore (worktrees/ and HANDOFF.md already ignored)"
+    skip ".workflow/.gitignore (already covers Docs: $mode)"
   fi
 }
 
@@ -1365,18 +1464,28 @@ prune_stale_files() {
 # ---------------------------------------------------------------- commands
 
 parse_install_args() {
-  FORCE=0; CLAUDE_CHOICE=""; NO_HOOK=0
+  FORCE=0; CLAUDE_CHOICE=""; NO_HOOK=0; DOCS_CHOICE=""
   for arg in "$@"; do
     case "$arg" in
       --force) FORCE=1 ;;
       --claude) CLAUDE_CHOICE=on ;;
       --no-claude) CLAUDE_CHOICE=off ;;
+      --local-docs) DOCS_CHOICE=local ;;
+      --tracked-docs) DOCS_CHOICE=tracked ;;
       --no-hook) NO_HOOK=1 ;;
       --no-color) disable_colors ;;
       -h|--help) usage; exit 0 ;;
       *) die "unknown argument: $arg" ;;
     esac
   done
+}
+
+# The mode init/update installs for: the flag when given, else the standards
+# value, else tracked.
+install_docs_mode() {
+  local root="$1"
+  if [ -n "$DOCS_CHOICE" ]; then printf '%s\n' "$DOCS_CHOICE"; return 0; fi
+  standards_docs_mode "$root"
 }
 
 cmd_init() {
@@ -1393,13 +1502,16 @@ cmd_init() {
            "$root/.workflow/research" "$root/.workflow/done"
   MANIFEST_STAGE="$(wf_mktemp)"
 
-  ensure_workflow_gitignore "$root"
+  install_file "$root/.workflow/standards.md" "$KIT/templates/project/.workflow/standards.md"
+  # --local-docs/--tracked-docs win; without a flag init defaults to tracked.
+  local docs_mode; docs_mode="$(install_docs_mode "$root")"
+  if [ -n "$DOCS_CHOICE" ]; then write_docs_line "$root" "$docs_mode"; fi
+  ensure_workflow_gitignore "$root" "$docs_mode"
 
   install_skills "$root" "$force"
   install_agents "$root" "$force"
   install_rulebooks "$root" "$force"
 
-  install_file "$root/.workflow/standards.md" "$KIT/templates/project/.workflow/standards.md"
   local log_mode="init"
   if [ "$force" = 1 ]; then log_mode="force"; fi
   install_or_update_log_file "$root" ".workflow/glossary.md" "$KIT/templates/project/.workflow/glossary.md" "## Terms" "$log_mode"
@@ -1410,8 +1522,16 @@ cmd_init() {
   install_gitattributes "$root"
   install_cli "$root" "$force"
   local claude=no commit_paths=".workflow/, .agents/, AGENTS.md and .gitattributes"
+  if [ "$docs_mode" = "local" ]; then
+    commit_paths=".workflow/bin/, .workflow/CONVENTIONS.md, .workflow/STYLE.md, .workflow/standards.md, .workflow/.gitignore, .agents/ and AGENTS.md — never the docs (specs, tasks, done, research stay local)"
+  fi
   if claude_enabled "$root" "$CLAUDE_CHOICE"; then
-    install_claude "$root" "$force"; claude=yes; commit_paths=".workflow/, .agents/, AGENTS.md, .gitattributes, .claude/ and CLAUDE.md"
+    install_claude "$root" "$force"; claude=yes
+    if [ "$docs_mode" = "local" ]; then
+      commit_paths="$commit_paths, plus .claude/ and CLAUDE.md"
+    else
+      commit_paths=".workflow/, .agents/, AGENTS.md, .gitattributes, .claude/ and CLAUDE.md"
+    fi
   fi
   if [ "$NO_HOOK" != 1 ]; then init_hook "$root"; else skip "pre-commit hook not installed (--no-hook)"; fi
   write_manifest "$root" "$claude"
@@ -1438,7 +1558,21 @@ cmd_update() {
   say "Updating the workflow in $root"
   mkdir -p "$root/.workflow"
   MANIFEST_STAGE="$(wf_mktemp)"
-  ensure_workflow_gitignore "$root"
+  # Resolve the Docs mode before anything writes: the flag wins, then the
+  # standards.md value. A mode switch to local seeds the archive ledger.
+  local prev_docs_mode docs_mode
+  prev_docs_mode="$(standards_docs_mode "$root")"
+  docs_mode="$(install_docs_mode "$root")"
+  if [ -n "$DOCS_CHOICE" ]; then write_docs_line "$root" "$docs_mode"; fi
+  ensure_workflow_gitignore "$root" "$docs_mode"
+  if [ "$docs_mode" = "local" ] && [ "$prev_docs_mode" != "local" ]; then
+    if have_python && [ -f "$BIN_DIR/workflow-core.py" ]; then
+      python3 "$BIN_DIR/workflow-core.py" seed-ledger 2>&1 | sed 's/^/  /' >&2 ||
+        warn "could not seed .workflow/done/.ledger: existing archives will error in validate until 'workflow validate --audit' passes once or you seed it by hand"
+    else
+      warn "cannot seed the archive ledger without python3: existing archives will error in validate"
+    fi
+  fi
   migrate_maps_to_research "$root"
   install_skills "$root" "$force"
   install_agents "$root" "$force"
@@ -1454,6 +1588,8 @@ cmd_update() {
   local claude=no
   if claude_enabled "$root" "$CLAUDE_CHOICE"; then install_claude "$root" "$force"; claude=yes; fi
   prune_stale_files "$root"
+  local prev_version=""
+  [ -f "$root/.workflow/.workflow-version" ] && prev_version="$(manifest_version "$root/.workflow/.workflow-version")"
   write_manifest "$root" "$claude"
   rm -f "$MANIFEST_STAGE"; MANIFEST_STAGE=""
   ok "updated to $VERSION"
@@ -1466,9 +1602,93 @@ cmd_update() {
       warn "you are on ${head_name:-a detached HEAD}, not $main_name: commit the update on $main_name first"
     fi
   fi
+  # A minor crossing tightens rules that old archives violate silently; count
+  # pre-existing violations once, never failing the update.
+  if [ -n "$prev_version" ] && [ "$prev_version" != "$VERSION" ] && have_python && [ -f "$BIN_DIR/workflow-core.py" ]; then
+    local prev_minor new_minor
+    prev_minor="$(version_part "$prev_version" 2)"
+    new_minor="$(version_part "$VERSION" 2)"
+    if [ "$(version_part "$prev_version" 1)" != "$(version_part "$VERSION" 1)" ] || [ "${new_minor:-0}" -gt "${prev_minor:-0}" ]; then
+      local audit_out audit_count
+      audit_out="$(cd "$root" && python3 "$BIN_DIR/workflow-core.py" validate --audit --format json 2>/dev/null)"
+      audit_count="$(printf '%s\n' "$audit_out" | python3 -c 'import sys, json
+try:
+  data = json.load(sys.stdin)
+  print(sum(1 for i in data.get("issues", []) if i.get("severity") == "ERROR"))
+except Exception:
+  print(0)' 2>/dev/null)"
+      if [ "${audit_count:-0}" -gt 0 ]; then
+        say "Pre-existing violations under the new rules: $audit_count error(s) — list them with: workflow validate --audit"
+      fi
+    fi
+  fi
   say ""
-  say "Your own files and entries (standards, specs, tasks, research, and user entries in glossary, decisions, technical-debt) were not touched."
 }
+# doctor_check_ignore_layout ROOT COUNTER - the .gitignore layout both real
+# projects ended up with (whole `.workflow/` and `.agents/` in the root
+# .gitignore) silently breaks the shared machinery: skills, agents, CLI and
+# rules never reach git. Also the mode-specific mismatch: tracked docs that
+# are ignored, or local docs that are committed.
+doctor_check_ignore_layout() {
+  local root="$1" counter="$2"
+  git -C "$root" rev-parse --is-inside-work-tree >/dev/null 2>&1 || return 0
+  local mode; mode="$(standards_docs_mode "$root")"
+
+  # Shared set must never be ignored, in either mode.
+  local probe ignored_any=""
+  for probe in .workflow/bin/workflow .workflow/standards.md .workflow/CONVENTIONS.md \
+               .agents/skills .agents/agents AGENTS.md .gitattributes; do
+    if git -C "$root" check-ignore -q --no-index -- "$probe" 2>/dev/null; then
+      ignored_any="$ignored_any $probe"
+    fi
+  done
+  if [ -n "$ignored_any" ]; then
+    warn "shared workflow files are ignored by git:${ignored_any} — remove the .workflow/ and .agents/ lines from the root .gitignore and use 'Docs: local' (workflow update --local-docs)"
+    bump "$counter"
+  fi
+
+  if [ "$mode" = "tracked" ]; then
+    local docs_ignored=""
+    for probe in .workflow/tasks/x.md .workflow/done/x.md .workflow/specs/x.md .workflow/decisions.md; do
+      if git -C "$root" check-ignore -q --no-index -- "$probe" 2>/dev/null; then
+        docs_ignored="$docs_ignored $probe"
+      fi
+    done
+    if [ -n "$docs_ignored" ]; then
+      warn "docs are ignored by git in Docs: tracked mode:${docs_ignored} — remove the ignore rules, or switch to 'Docs: local' (workflow update --local-docs)"
+      bump "$counter"
+    fi
+    return 0
+  fi
+
+  # Local mode: nothing outside the shared set may be tracked.
+  local staged_list rel bad=""
+  staged_list="$(git -C "$root" ls-files -- .workflow 2>/dev/null || true)"
+  if [ -n "$staged_list" ]; then
+    while IFS= read -r rel; do
+      case "$rel" in
+        .workflow/bin/*|.workflow/CONVENTIONS.md|.workflow/STYLE.md|.workflow/standards.md|\
+.workflow/.gitignore|.workflow/.workflow-version|.workflow/.*.workflow-managed) continue ;;
+      esac
+      bad="$bad $rel"
+    done <<EOF
+$staged_list
+EOF
+  fi
+  if [ -n "$bad" ]; then
+    warn "local docs are tracked in git:${bad} — untrack them: git rm -r --cached .workflow/specs .workflow/tasks .workflow/done .workflow/research .workflow/decisions.md .workflow/glossary.md .workflow/technical-debt.md (Docs: local keeps them out of git)"
+    bump "$counter"
+  fi
+
+  # History warning: checking out an old commit that has the docs tracked
+  # deletes the local copies on the way back.
+  if git -C "$root" rev-parse --verify -q HEAD >/dev/null 2>&1; then
+    if git -C "$root" ls-tree -r --name-only HEAD -- .workflow/tasks .workflow/done .workflow/specs 2>/dev/null | grep -q .; then
+      warn "HEAD history still tracks docs that are now local: checking out such a commit and back deletes the local files — keep a backup before switching to old commits"
+    fi
+  fi
+}
+
 
 # Doctor reports what is installed. Task and decision checks are not
 # re-implemented here: it runs `workflow validate`, the one source of those
@@ -1674,6 +1894,7 @@ cmd_doctor() {
       warn ".workflow/worktrees/ is not ignored by git; run 'workflow update' to add .workflow/.gitignore"
       problems=$((problems + 1))
     fi
+    doctor_check_ignore_layout "$root" problems
   fi
 
   if have_python; then
@@ -2168,9 +2389,9 @@ workflow $VERSION - a project workflow for coding agents
 Usage: workflow [-C <dir>] [--no-color] <command> ...
 
 Setup (from a toolkit checkout):
-  workflow init [--force] [--claude|--no-claude] [--no-hook]
+  workflow init [--force] [--claude|--no-claude] [--no-hook] [--local-docs|--tracked-docs]
                                install into the current project, with its pre-commit hook
-  workflow update [--force] [--claude|--no-claude] [--no-hook]
+  workflow update [--force] [--claude|--no-claude] [--no-hook] [--local-docs|--tracked-docs]
                                re-copy skills, rules and CLI; never installs the hook
   workflow uninstall           remove the installed skills, agents, rulebook and CLI
 
@@ -2183,6 +2404,7 @@ Anywhere, including the project's own copy, .workflow/bin/workflow:
   workflow next [--effort SLUG] [--all] [--brief] [--format text|json]
                                ready tasks by priority, then paused and blocked
   workflow task start <task>   activate a task, record Base commit and update spec
+  workflow task show <task>    inspect a task's fields, proof and archive readiness
   workflow task archive <task> verify proof and move a finished task to done/
   workflow task land <task> [--cleanup]
                                merge an archived task branch onto its target branch
@@ -2196,8 +2418,10 @@ the CLI into .workflow/bin/. --claude also writes .claude/skills/,
 .claude/agents/ and a CLAUDE.md that imports AGENTS.md; it is on by default when
 the project already has CLAUDE.md or .claude/. A block in .gitattributes gives
 .workflow/decisions.md and glossary.md git's union merge. .workflow/.gitignore
-keeps worktrees/ and HANDOFF.md out of git. Research notes live in
-.workflow/research/.
+keeps worktrees/ and HANDOFF.md out of git. --local-docs writes `Docs: local` into
+standards.md: the workflow machinery is committed but specs, tasks, done/ and
+research/ stay out of git (an allowlist in .workflow/.gitignore) and are shared
+across worktrees. Research notes live in .workflow/research/.
 EOF
 }
 

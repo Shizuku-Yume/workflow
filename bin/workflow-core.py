@@ -32,17 +32,19 @@ import subprocess
 import sys
 import tempfile
 
-VERSION = "2.12.0"
+VERSION = "2.13.0"
 KNOWN_FIELDS = {
     "task", "effort", "task type", "base commit", "base branch", "delivers", "blocked by",
     "files", "read first", "check", "covers", "question", "time box", "priority",
-    "status", "integration branch", "resources",
+    "status", "integration branch", "resources", "executor",
 }
 TASK_TYPES = ("feature", "bugfix", "spike", "refactor")
 PRIORITY_RANK = {"critical": 0, "high": 1, "normal": 2, "low": 3}
 SPEC_STATUSES = ("proposed", "in progress", "done")
 TASK_STATUSES = ("active", "paused", "blocked")
 FINISHED_STATUSES = ("done", "completed", "archived")
+SHA_RE = re.compile(r"^[0-9a-f]{7,40}$", re.IGNORECASE)
+REVIEW_PASS_EXAMPLE = "`Review: pass (base 1a2b3c4, reviewer oracle)`"
 DECISION_REQUIRED_FIELDS = ("Decided", "Instead of", "Because")
 DECISION_FIELDS = ("Decided", "Instead of", "Because", "Decided by", "Revisit when",
                    "Supersedes", "Effort")
@@ -70,6 +72,145 @@ STANDARDS_PLACEHOLDER_RE = re.compile(
     r"<TODO:[^>]+>|<(install|run|test|typecheck|lint) command>|<direct \| local-merge \| pr>"
 )
 
+# Docs mode (CONVENTIONS, standards.md): `Docs: local` keeps the docs set —
+# everything under .workflow/ outside the shared set below — on disk only,
+# never committed. Absent, unknown, or a `<...>` placeholder value means
+# tracked, today's behaviour.
+SHARED_WORKFLOW_FILES = (
+    "CONVENTIONS.md", "STYLE.md", "standards.md",
+    ".gitignore", ".workflow-version",
+)
+SHARED_WORKFLOW_DIRS = ("bin",)
+
+
+def shared_workflow_relset():
+    """Repo-relative paths of the always-committed set under .workflow/."""
+    rels = []
+    for name in SHARED_WORKFLOW_DIRS:
+        rels.append(".workflow/%s" % name)
+    for name in SHARED_WORKFLOW_FILES:
+        rels.append(".workflow/%s" % name)
+    return rels
+
+
+def is_shared_workflow_path(rel):
+    """True when a repo-relative .workflow/ path is in the always-committed set."""
+    rel = rel.replace(os.sep, "/").lstrip("/")
+    if not rel.startswith(".workflow"):
+        return False
+    if rel == ".workflow":
+        return False
+    rest = rel[len(".workflow/"):] if rel.startswith(".workflow/") else ""
+    if not rest:
+        return False
+    top = rest.split("/", 1)[0]
+    if top in SHARED_WORKFLOW_DIRS:
+        return True
+    if rest in SHARED_WORKFLOW_FILES:
+        return True
+    if top.startswith(".") and top.endswith(".workflow-managed") and "/" not in rest:
+        return True
+    return False
+
+
+def standards_value(lines, key):
+    """First `<key>: <value>` line of standards.md content, or '' when absent."""
+    pattern = re.compile(r"^" + re.escape(key) + r"\s*:\s*(.*)$", re.IGNORECASE)
+    for line in lines:
+        m = pattern.match(line.strip())
+        if m:
+            return m.group(1).strip()
+    return ""
+
+
+def docs_mode(wf):
+    """'local' or 'tracked' from .workflow/standards.md's `Docs:` line."""
+    path = os.path.join(wf, "standards.md")
+    if not os.path.isfile(path):
+        return "tracked"
+    try:
+        lines = read_lines(path)
+    except OSError:
+        return "tracked"
+    value = standards_value(lines, "Docs")
+    if not value:
+        return "tracked"
+    if value.startswith("<"):
+        return "tracked"
+    return "local" if value.strip().lower() == "local" else "tracked"
+
+
+def main_workflow_dir(root):
+    """The main checkout's .workflow/ when run inside a linked worktree.
+
+    A linked worktree's .git is a file pointing at <common>/worktrees/<name>;
+    the main checkout shares the common git dir. Returns None outside a linked
+    worktree or when the layout does not resolve back to .workflow/.
+    """
+    common = (git_out(root, "rev-parse", "--git-common-dir") or "").strip()
+    if not common:
+        return None
+    if not os.path.isabs(common):
+        common = os.path.normpath(os.path.join(root, common))
+    common = os.path.realpath(common)
+    root_real = os.path.realpath(root)
+    if os.path.realpath(os.path.join(common, os.pardir)) == root_real:
+        return None
+    wf = os.path.join(os.path.dirname(common), ".workflow")
+    return wf if os.path.isdir(wf) else None
+
+
+def share_local_docs(root):
+    """Symlink the main checkout's local docs into a linked worktree.
+
+    In Docs: local mode a linked worktree shares the main checkout's docs: for
+    every top-level entry of the main .workflow/ that is outside the shared
+    set and missing here, create one symlink inside this worktree's
+    .workflow/. A real file or directory already present is never replaced,
+    and worktrees/ is never linked.
+    """
+    wf = os.path.join(root, ".workflow")
+    if not os.path.isdir(wf):
+        return
+    if docs_mode(wf) != "local":
+        return
+    main_wf = main_workflow_dir(root)
+    if not main_wf or os.path.realpath(main_wf) == os.path.realpath(wf):
+        return
+    try:
+        entries = sorted(os.listdir(main_wf))
+    except OSError:
+        return
+    for name in entries:
+        if name in SHARED_WORKFLOW_DIRS or name in SHARED_WORKFLOW_FILES:
+            continue
+        if name == "worktrees":
+            continue
+        src = os.path.join(main_wf, name)
+        dst = os.path.join(wf, name)
+        if os.path.lexists(dst):
+            continue
+        try:
+            os.symlink(src, dst)
+        except OSError:
+            pass
+
+
+def docs_allowed_roots(root):
+    """Roots under which workflow docs may resolve: this tree, plus the main
+    checkout's .workflow/ in local mode — and nothing wider, so a symlink into
+    the main checkout's code or shared files never passes path-safety."""
+    roots = [os.path.realpath(root)]
+    wf = os.path.join(root, ".workflow")
+    if docs_mode(wf) != "local":
+        return roots
+    main_wf = main_workflow_dir(root)
+    if main_wf:
+        extra = os.path.realpath(main_wf)
+        if extra not in roots:
+            roots.append(extra)
+    return roots
+
 # ---------------------------------------------------------------- helpers
 
 def project_root():
@@ -81,7 +222,65 @@ def project_root():
             return out.stdout.strip()
     except OSError:
         pass
+
     return os.getcwd()
+
+
+def resolve_commit(root, ref):
+    """True when ref resolves to an existing commit object."""
+    ready, _ = git_result(root, "rev-parse", "--verify", "--quiet",
+                          "--end-of-options", ref + "^{commit}")
+    return ready
+
+
+def collapse_issues(issues):
+    """Collapse repeated identical warnings into one line with a count."""
+    counts = {}
+    out = []
+    for item in issues:
+        if item["severity"] != "WARNING":
+            out.append(item)
+            continue
+        key = (item["severity"], item["file"], item["line"], item["message"], item["suggestion"])
+        if key in counts:
+            idx = counts[key]
+            out[idx]["count"] = out[idx].get("count", 1) + 1
+        else:
+            counts[key] = len(out)
+            out.append(dict(item))
+    return out
+
+
+REVIEW_BASE_RE = re.compile(r"\bbase\s+([0-9a-f]{7,40})(?![0-9a-f])", re.IGNORECASE)
+REVIEW_BASE_LOOSE_RE = re.compile(r"\bbase\s+(\S+?)[,)\s]", re.IGNORECASE)
+
+
+def review_base_problems(value, lineno, root=None):
+    """[(line, message, fix)] for a malformed or non-commit `base <sha>` in a Review line."""
+    problems = []
+    m = REVIEW_BASE_RE.search(value)
+    if m:
+        sha = m.group(1)
+    else:
+        loose = REVIEW_BASE_LOOSE_RE.search(value)
+        if loose:
+            token = loose.group(1).rstrip(",.;:)")
+            if not SHA_RE.match(token):
+                problems.append((lineno,
+                                 "Review cites base '%s', which is not a 7-40 hex commit id" % token,
+                                 "Record the commit the review ran on, 7-40 hex chars, e.g. %s."
+                                 % REVIEW_PASS_EXAMPLE))
+                return problems
+            sha = token
+        else:
+            return problems
+    if root is not None and not resolve_commit(root, sha):
+        problems.append((lineno,
+                         "Review base commit '%s' does not resolve to a commit" % sha,
+                         "Record the commit the review actually ran on; it must exist in this repository."))
+    return problems
+
+
 
 
 def read_lines(path):
@@ -104,28 +303,84 @@ def task_ref(effort, number):
 
 
 def is_safe_path(path, root):
-    """True if path resolves within root."""
+    """True if path resolves within root (or, in local docs mode, within the
+    main checkout's .workflow/ docs area that this worktree shares). A path
+    that belongs to the shared, committed set (bin/, CONVENTIONS.md, ...) is
+    never accepted outside this tree."""
     try:
-        real_root = os.path.realpath(root)
         real_path = os.path.realpath(path)
-        common = os.path.commonpath([real_root, real_path])
-        return common == real_root
+        local_root = os.path.realpath(root)
+        in_local_tree = False
+        try:
+            in_local_tree = os.path.commonpath([local_root, real_path]) == local_root
+        except (ValueError, OSError):
+            in_local_tree = False
+        if in_local_tree:
+            return True
+        # Outside this tree: allowed only into the main checkout's .workflow/
+        # and only for local-docs entries, never the shared set.
+        rel_parts = os.path.relpath(real_path, local_root)
+        for base in docs_allowed_roots(root)[1:]:
+            try:
+                if os.path.commonpath([base, real_path]) != base:
+                    continue
+            except (ValueError, OSError):
+                continue
+            rel_inside = os.path.relpath(real_path, base).replace(os.sep, "/")
+            top = rel_inside.split("/", 1)[0]
+            if top in SHARED_WORKFLOW_DIRS or rel_inside in SHARED_WORKFLOW_FILES:
+                return False
+            if top.startswith(".") and top.endswith(".workflow-managed") and "/" not in rel_inside:
+                return False
+            return True
+        return False
     except (ValueError, OSError):
         return False
 
 
 def is_subpath(path, base):
-    """True if canonical path resolves strictly within canonical base directory."""
+    """True if canonical path resolves strictly within canonical base directory.
+    When path is itself a symlink (a local-mode worktree docs share), it is
+    accepted if its target resolves inside the same project layout — i.e. the
+    real path sits under the base's parent's tree in either checkout."""
     try:
         real_base = os.path.realpath(base)
         real_path = os.path.realpath(path)
         if real_base == real_path:
             return False
-        common = os.path.commonpath([real_base, real_path])
-        return common == real_base
+        try:
+            if os.path.commonpath([real_base, real_path]) == real_base:
+                return True
+        except (ValueError, OSError):
+            pass
+        # Local docs mode: `path` may be the worktree symlink into the main
+        # checkout's .workflow. Accept it when the real path sits inside the
+        # main checkout's copy of the same .workflow subtree.
+        if os.path.islink(path):
+            wf_tail = os.sep + ".workflow" + os.sep
+            if wf_tail in real_base + os.sep or real_base.endswith(os.sep + ".workflow"):
+                main_wf = main_workflow_dir(os.path.dirname(real_base.rstrip(os.sep)) if real_base.endswith(".workflow") else real_base)
+                if main_wf:
+                    # Map base under the local .workflow onto the main one.
+                    local_wf = real_base[:real_base.index(".workflow") + len(".workflow")] if ".workflow" in real_base else None
+                    if local_wf and real_base.startswith(local_wf):
+                        rel = os.path.relpath(real_base, local_wf)
+                        main_base = os.path.realpath(os.path.join(main_wf, rel)) if rel != "." else os.path.realpath(main_wf)
+                        try:
+                            if os.path.commonpath([main_base, real_path]) == main_base or real_path == main_base:
+                                return True
+                        except (ValueError, OSError):
+                            pass
+        if os.path.islink(base):
+            target = os.path.realpath(base)
+            try:
+                if os.path.commonpath([target, real_path]) == target:
+                    return True
+            except (ValueError, OSError):
+                return False
+        return False
     except (ValueError, OSError):
         return False
-
 
 def is_lexical_subpath(path, base):
     """True if normalized path is strictly within normalized base directory without resolving symlinks."""
@@ -329,6 +584,76 @@ def no_result_value(value):
     return False
 
 
+LEDGER_NAME = ".ledger"
+
+
+def ledger_path(wf):
+    return os.path.join(wf, "done", LEDGER_NAME)
+
+
+def ledger_file_hash(path):
+    """Stable content hash for one archived task file."""
+    import hashlib
+    try:
+        with open(path, "rb") as fh:
+            return hashlib.sha256(fh.read()).hexdigest()[:16]
+    except OSError:
+        return ""
+
+
+def read_ledger(wf):
+    """{repo-relative done path: hash} recorded in .workflow/done/.ledger."""
+    entries = {}
+    path = ledger_path(wf)
+    if not os.path.isfile(path):
+        return entries
+    try:
+        for line in read_lines(path):
+            parts = line.split(None, 1)
+            if len(parts) == 2 and parts[1].strip():
+                entries[parts[1].strip()] = parts[0].strip()
+    except OSError:
+        pass
+    return entries
+
+
+def ledger_record(root, wf, rel_path):
+    """Append one archive to the ledger (idempotent per path+content)."""
+    entries = read_ledger(wf)
+    full = os.path.join(root, rel_path)
+    digest = ledger_file_hash(full)
+    if entries.get(rel_path) == digest:
+        return
+    entries[rel_path] = digest
+    lines = ["%s %s" % (entries[key], key) for key in sorted(entries)]
+    content = "\n".join(lines) + "\n"
+    replace_file_atomically(ledger_path(wf), content)
+
+
+def seed_ledger_if_empty(wf, root):
+    """Grandfather done/ files already present when local mode starts.
+
+    The ledger stands in for HEAD in local mode, so archives that predate the
+    switch are seeded exactly like HEAD-committed ones in tracked mode: never
+    re-judged without --audit.
+    """
+    entries = read_ledger(wf)
+    if entries:
+        return 0
+    done_dir = os.path.join(wf, "done")
+    seeded = 0
+    for path in task_files(done_dir, root=root):
+        rel = os.path.relpath(path, root).replace(os.sep, "/")
+        entries[rel] = ledger_file_hash(path)
+        seeded += 1
+    if not seeded:
+        return 0
+    lines = ["%s %s" % (entries[key], key) for key in sorted(entries)]
+    content = "\n".join(lines) + "\n"
+    replace_file_atomically(ledger_path(wf), content)
+    return seeded
+
+
 def archive_proof_problems(shown, meta, spike=False):
     """[(line, message, fix)] for the archive gate in CONVENTIONS §2.
 
@@ -357,13 +682,14 @@ def archive_proof_problems(shown, meta, spike=False):
         if not after_value and not (waived and waived["value"]):
             line = after["line"] if after else (waived["line"] if waived else 1)
             problems.append((line, "archived without a Check after or Check waived record",
-                             "Run the Check on the final code and record `Check after:` in "
-                             "## Progress, or record `Check waived: <reason>` if the user waived it."))
+                             "Run the Check on the final code and record its result in ## "
+                             "Progress, e.g. `Check after: 42 passed`, or record "
+                             "`Check waived: <reason>` if the user waived it."))
         if after_value:
             if no_result_value(after_value):
                 problems.append((after["line"], "Check after records no result",
-                                 "Run the Check and record its result, or record "
-                                 "`Check waived: <reason>` if the user waived it."))
+                                 "Run the Check and record its result, e.g. `Check after: "
+                                 "42 passed`, or record `Check waived: <reason>` if the user waived it."))
             if TEMP_PATH_RE.search(after_value):
                 problems.append((after["line"], "Check after cites a temporary path",
                                  "Move the receipt under the Evidence directory named in "
@@ -371,29 +697,36 @@ def archive_proof_problems(shown, meta, spike=False):
         if review is None or not review["value"].strip():
             line = review["line"] if review else 1
             problems.append((line, "archived without a Review record",
-                             "Run flow-verify and record `Review: pass (base <sha>)`, or "
-                             "`Review: skipped — <reason>`."))
+                             "Run flow-verify and record %s, or "
+                             "`Review: skipped — <agent tried>: <error>`." % REVIEW_PASS_EXAMPLE))
         else:
             outcome, detail = review_outcome(review["value"])
             if outcome == "pass":
                 if not detail:
                     problems.append((review["line"],
                                      "Review: pass needs a base commit or reviewer detail",
-                                     "Record `Review: pass (base <sha>)` or `Review: pass (base <sha>, reviewer <id>)`."))
+                                     "Record the canonical pass line %s." % REVIEW_PASS_EXAMPLE))
                 elif SELF_REVIEW_RE.search(detail):
                     problems.append((review["line"],
                                      "self-review does not satisfy Review: pass",
-                                     "Run flow-verify in a fresh context, or record `Review: skipped — <reason>` if no fresh reviewer can run."))
+                                     "Run flow-verify in a fresh context and record %s, or "
+                                     "`Review: skipped — <agent tried>: <error>` if no fresh reviewer can run."
+                                     % REVIEW_PASS_EXAMPLE))
             elif outcome == "blocked":
                 problems.append((review["line"], "archived with Review: blocked",
-                                 "Resolve the blocking findings, or record the user's waiver as "
-                                 "`Review: waived — <finding>; user, <YYYY-MM-DD>`."))
+                                 "Fix the findings and re-review, record the user's waiver as "
+                                 "`Review: waived — <finding>; user, <YYYY-MM-DD>`, or keep the "
+                                 "task open with `Status: blocked` and a ## Blocked section "
+                                 "(flow-break amend) instead of archiving."))
             elif outcome in ("skipped", "waived") and not detail:
                 problems.append((review["line"], "Review: %s needs a reason" % outcome,
-                                 "Add the reason after the outcome."))
+                                 "Add the reason after the outcome, e.g. "
+                                 "`Review: skipped — <agent tried>: <error>`."))
             elif outcome not in REVIEW_OUTCOMES:
-                problems.append((review["line"], "invalid Review outcome '%s'" % outcome,
-                                 "Use pass, blocked, skipped, or waived."))
+                problems.append((review["line"],
+                                 "invalid Review outcome '%s' in line '%s'"
+                                 % (outcome, review["value"]),
+                                 "Use pass, blocked, skipped, or waived, e.g. %s." % REVIEW_PASS_EXAMPLE))
     base = meta.get("base commit").strip()
     if base.startswith("<") and base.endswith(">"):
         problems.append((meta.line.get("base commit", 1),
@@ -665,9 +998,10 @@ class Validator(object):
         self.tasks_dir = os.path.join(self.wf, "tasks") + os.sep
         self.done_dir = os.path.join(self.wf, "done") + os.sep
         self.lines_cache = {}
+        self.docs_mode = docs_mode(self.wf)
 
     def file_lines(self, path):
-        if self.staged:
+        if self.staged and self.docs_mode != "local":
             rel = self.rel(path)
             ready, text = git_result(self.root, "show", ":%s" % rel)
             if not ready:
@@ -716,6 +1050,8 @@ class Validator(object):
             if not os.path.isdir(os.path.join(self.wf, "tasks")):
                 self.issue("WARNING", os.path.join(self.wf, "tasks"), 1,
                            "tasks directory is missing", "Run: workflow init")
+        if self.staged and self.docs_mode == "local":
+            self.check_staged_litter()
         self.collect()
         self.check_required()
         self.check_types_and_slugs()
@@ -727,6 +1063,7 @@ class Validator(object):
         self.check_priorities()
         self.check_covers()
         self.check_bases()
+        self.check_review_shas()
         self.check_files_field()
         self.check_temp_in_check()
         self.check_cycles(edges)
@@ -736,8 +1073,10 @@ class Validator(object):
         self.check_decisions()
         self.check_standards()
         self.check_progress_size()
+        self.check_litter()
+
     def collect(self):
-        if self.staged:
+        if self.staged and self.docs_mode != "local":
             ready, listing = git_result(self.root, "ls-files", "--stage", "--",
                                         ".workflow/tasks", ".workflow/done")
             if ready and listing:
@@ -783,11 +1122,13 @@ class Validator(object):
             self.files.sort(key=lambda p: p.encode("utf-8", "surrogateescape"))
             return
 
+        self._litter = {"tasks": [], "done": []}
         for sub in ("tasks", "done"):
             directory = os.path.join(self.wf, sub)
             for path in task_files(directory, root=self.root):
                 m = TASK_FILE_RE.match(os.path.basename(path))
                 if not m:
+                    self._litter[sub].append(path)
                     continue
                 self.files.append(path)
                 self.number[path] = norm_number(m.group(1))
@@ -802,6 +1143,41 @@ class Validator(object):
                 self.index.setdefault(key, path)
                 if sub == "tasks":
                     self.active.add(key)
+
+    def check_staged_litter(self):
+        """In local docs mode nothing under .workflow/ outside the shared set
+        may be staged: the docs set lives on disk only."""
+        ready, listing = git_result(self.root, "ls-files", "--cached", "--", ".workflow")
+        if not ready or not listing:
+            return
+        for rel in sorted(set(listing.splitlines())):
+            rel = rel.strip()
+            if not rel.startswith(".workflow/"):
+                continue
+            if is_shared_workflow_path(rel):
+                continue
+            self.issue("ERROR", os.path.join(self.root, rel), 1,
+                       "staged local-docs path %s, which Docs: local keeps out of git" % rel,
+                       "Unstage it: git restore --staged %s — local docs are never committed."
+                       % rel)
+
+    # Non-task .md files that legitimately live under done/ (CONVENTIONS §2).
+    NON_TASK_OK = {"closeout.md"}
+
+    def check_litter(self):
+        """Non-task .md files under tasks/ or done/ are litter, collapsed to one warning."""
+        for sub in ("tasks", "done"):
+            paths = [p for p in (getattr(self, "_litter", {}) or {}).get(sub) or []
+                     if os.path.basename(p) not in self.NON_TASK_OK]
+            if not paths:
+                continue
+            names = ", ".join(os.path.basename(p) for p in sorted(paths)[:5])
+            if len(paths) > 5:
+                names += ", +%d more" % (len(paths) - 5)
+            self.issue("WARNING", sorted(paths)[0], 1,
+                       "%d non-task file(s) under .workflow/%s/: %s" % (len(paths), sub, names),
+                       "Move them to the Evidence directory or research/.")
+
     def check_required(self):
         for path in self.files:
             meta = self.meta[path]
@@ -814,6 +1190,23 @@ class Validator(object):
                     value = meta.get(key)
                     line = meta.line.get(key, 1)
                 if not value:
+                    if name == "Task" and not meta.get("task"):
+                        # Distinguish a malformed H1 from a missing one: the
+                        # task title must be '# NN: Title' exactly.
+                        h1 = ""
+                        for raw in self.lines(path)[:5]:
+                            stripped = raw.strip()
+                            if stripped.startswith("# ") and not TITLE_RE.match(stripped):
+                                h1 = stripped
+                                break
+                            if stripped and not stripped.startswith("#"):
+                                break
+                        if h1:
+                            self.issue(self.sev(path), path, 1,
+                                       "task heading '%s' does not match '# NN: Title'" % h1.lstrip("# ").strip(),
+                                       "Rename the first heading to '# %s: <title>' so the number matches the filename."
+                                       % os.path.basename(path).split("-", 1)[0])
+                            continue
                     self.issue(self.sev(path), path, line,
                                "missing or empty required %s field" % name,
                                "Add a nonempty %s field (Task may be '# NN: title'; "
@@ -1082,6 +1475,11 @@ class Validator(object):
     def check_bases(self):
         commits, branches = {}, {}
         for path in self.files:
+            in_done = path.startswith(self.done_dir)
+            if in_done and not self.audit:
+                # A Base commit that no longer resolves under done/ is noise on
+                # history (same rule as Base branch): only --audit re-checks it.
+                continue
             value = self.meta[path].get("base commit").strip()
             if value and value != "<commit-sha>":
                 commits.setdefault(value, []).append(path)
@@ -1096,12 +1494,11 @@ class Validator(object):
         for value in sorted(commits):
             ok = False
             if is_git:
-                ok = subprocess.run(["git", "-C", self.root, "rev-parse", "--verify", "--quiet",
-                                     "--end-of-options", value + "^{commit}"],
-                                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode == 0
+                ok = resolve_commit(self.root, value)
             if not ok:
                 for path in commits[value]:
-                    self.issue(self.sev(path), path, self.line_of(path, "base commit"),
+                    severity = "WARNING" if path.startswith(self.done_dir) else self.sev(path)
+                    self.issue(severity, path, self.line_of(path, "base commit"),
                                "invalid Base commit '%s'" % value,
                                "Use an existing git commit ref, or <commit-sha> for drafts.")
         for branch in sorted(branches):
@@ -1118,6 +1515,38 @@ class Validator(object):
                     self.issue(self.sev(path), path, self.line_of(path, "base branch"),
                                "invalid Base branch '%s'" % branch,
                                "Use an existing blocker branch name, or drop Base branch once rebased.")
+
+    def check_review_shas(self):
+        """`Review: pass|blocked (base <sha>)` must cite a real 7-40 hex commit.
+
+        Malformed or unresolvable SHAs are errors on open tasks and new
+        archives; under done/ they only surface (as warnings) with --audit,
+        matching the Base commit noise rule.
+        """
+        for path in self.files:
+            meta = self.meta[path]
+            lines = self.lines(path)
+            if not lines:
+                continue
+            shown = visible_lines(lines)
+            review = progress_proofs(shown)["review"]
+            if not review or not review["value"]:
+                continue
+            outcome, _ = review_outcome(review["value"])
+            if outcome not in ("pass", "blocked"):
+                continue
+            problems = review_base_problems(review["value"], review["line"], root=self.root)
+            if not problems:
+                continue
+            in_done = path.startswith(self.done_dir)
+            for line, message, suggestion in problems:
+                if in_done:
+                    if not self.audit:
+                        continue
+                    self.issue("WARNING", path, line, message, suggestion)
+                else:
+                    self.issue("ERROR", path, line, message, suggestion)
+
     def check_cycles(self, edges):
         state = {}
 
@@ -1154,21 +1583,34 @@ class Validator(object):
 
         A task moves to done/ with its checkboxes ticked, a `Check after` or
         `Check waived`, a `Review:` line, and no placeholder Base commit
-        (CONVENTIONS §2). Only paths absent from HEAD's tree are checked by
-        default, so an old archive that predates the rule (or a checkout of one)
-        stays quiet. Passing --audit checks all archived tasks. Rule 9 — a
-        Status still present under done/ — is validate-only, since `task archive`
-        strips it.
+        (CONVENTIONS §2). In tracked mode only paths absent from HEAD's tree
+        are checked by default, so an old archive that predates the rule (or a
+        checkout of one) stays quiet. In local docs mode nothing under done/ is
+        committed, so the ledger (.workflow/done/.ledger) stands in for HEAD:
+        `task archive` records every archive it makes, the switch to local mode
+        seeds the ledger with the archives present at that moment, and every
+        done/ task missing from the ledger is judged. Passing --audit checks
+        all archived tasks in both modes. Rule 9 — a Status still present
+        under done/ — is validate-only, since `task archive` strips it.
         """
         committed = set()
         if not self.audit:
-            if not self.head_exists():
-                return
-            ready, listing = git_result(self.root, "ls-tree", "-r", "--name-only", "HEAD", "--",
-                                        ".workflow/done")
-            if not ready:
-                return
-            committed = set(listing.splitlines())
+            if self.docs_mode == "local":
+                # The entry exempts the archive only while the file is exactly
+                # what `task archive` (or the mode switch) recorded; an edited
+                # or replaced file is judged like a new archive.
+                for rel_path, digest in read_ledger(self.wf).items():
+                    full = os.path.join(self.root, rel_path)
+                    if digest and ledger_file_hash(full) == digest:
+                        committed.add(rel_path)
+            else:
+                if not self.head_exists():
+                    return
+                ready, listing = git_result(self.root, "ls-tree", "-r", "--name-only", "HEAD", "--",
+                                            ".workflow/done")
+                if not ready:
+                    return
+                committed = set(listing.splitlines())
         for path in self.files:
             rel = self.rel(path)
             if not rel.startswith(".workflow/done/"):
@@ -1184,10 +1626,11 @@ class Validator(object):
                 self.issue("ERROR", path, meta.line.get("status", 1),
                            "archived task still has a Status",
                            "Drop the Status field; only `workflow task archive` may move a task.")
+
     def specs(self):
         """(effort, path, meta) for every spec file, sorted by effort."""
         found = []
-        if self.staged:
+        if self.staged and self.docs_mode != "local":
             ready, listing = git_result(self.root, "ls-files", "--stage", "--", ".workflow/specs")
             if ready and listing:
                 for line in listing.splitlines():
@@ -1242,7 +1685,7 @@ class Validator(object):
         for effort, path, meta in self.specs():
             if meta.get("status").strip().lower() != "done":
                 continue
-            if not self.audit:
+            if not self.audit and self.docs_mode != "local":
                 if not self.head_exists():
                     return
                 ready, text = git_result(self.root, "show", "HEAD:.workflow/specs/%s.md" % effort)
@@ -1299,10 +1742,12 @@ class Validator(object):
                            "Write check logs and receipts under the Evidence directory named in standards.md instead of /tmp.")
 
     def check_progress_size(self):
-        """An open task file's ## Progress is state, not a log (CONVENTIONS §7)."""
+        """An open task file's ## Progress is state, not a log (CONVENTIONS §7).
+        Archives answer this too under --audit."""
         for path in self.files:
             if not path.startswith(self.tasks_dir):
-                continue
+                if not (self.audit and path.startswith(self.done_dir)):
+                    continue
             lines = self.lines(path)
             if not lines:
                 continue
@@ -1495,6 +1940,46 @@ def decision_problems(lines):
     return problems
 
 
+def version_tuple(text):
+    """(major, minor, patch) of a dotted version string, missing parts as 0."""
+    parts = []
+    for piece in (text or "").split(".")[:3]:
+        digits = ""
+        for ch in piece:
+            if ch.isdigit():
+                digits += ch
+            else:
+                break
+        parts.append(int(digits) if digits else 0)
+    while len(parts) < 3:
+        parts.append(0)
+    return tuple(parts)
+
+
+def version_drift_line(root):
+    """One-line drift warning when the project's workflow is a minor or more
+    behind this CLI, else ''. stderr nudges already cover the reverse."""
+    vf = os.path.join(root, ".workflow", ".workflow-version")
+    if not os.path.isfile(vf):
+        return ""
+    project = ""
+    try:
+        for line in read_lines(vf):
+            if line.startswith("version: "):
+                project = line[len("version: "):].strip()
+                break
+    except OSError:
+        return ""
+    if not project or project == VERSION:
+        return ""
+    mine = version_tuple(project)
+    ours = version_tuple(VERSION)
+    if ours[:2] > mine[:2]:
+        return ("project workflow is %s, this CLI is %s: run 'workflow update'"
+                % (project, VERSION))
+    return ""
+
+
 def cmd_validate(args):
     opts, code = parse_common(args, VALIDATE_USAGE, ("strict", "audit", "staged"))
     if code is not None:
@@ -1505,34 +1990,46 @@ def cmd_validate(args):
         if not ready:
             sys.stderr.write("Error: --staged requires a git repository\n")
             return 2
+    share_local_docs(root)
     validator = Validator(root, audit=opts["audit"], staged=opts["staged"])
     validator.run()
-    errors, warnings = validator.errors, validator.warnings
+    issues = collapse_issues(validator.issues)
+    errors = sum(1 for i in issues if i["severity"] == "ERROR")
+    warnings = sum(1 for i in issues if i["severity"] != "ERROR")
     if errors or (opts["strict"] and warnings):
         status = 2
     elif warnings:
         status = 1
     else:
         status = 0
+    drift = version_drift_line(root)
     if opts["format"] == "json":
         out = {"valid": status == 0 and errors == 0 and warnings == 0, "errors": errors,
-               "warnings": warnings, "tasks": len(validator.files), "issues": validator.issues}
+               "warnings": warnings, "tasks": len(validator.files), "issues": issues}
+        if drift:
+            out["version_drift"] = drift
         sys.stdout.write(json.dumps(out, ensure_ascii=False, separators=(",", ":")) + "\n")
         return status
     color = colors_enabled(opts["no_color"])
     red, yellow, blue, off = ("\033[31m", "\033[33m", "\033[34m", "\033[0m") if color else ("",) * 4
     out = []
-    for item in validator.issues:
+    for item in issues:
         warn = item["severity"] == "WARNING"
-        out.append("%s%s:%s %s:%d: %s\n  Fix: %s\n" % (
+        count = ""
+        if item.get("count", 1) > 1:
+            count = " (x%d)" % item["count"]
+        out.append("%s%s:%s %s:%d: %s%s\n  Fix: %s\n" % (
             yellow if warn else red, "Warning" if warn else "Error", off,
-            item["file"], item["line"], item["message"], item["suggestion"]))
+            item["file"], item["line"], item["message"], count, item["suggestion"]))
     if status == 0:
         out.append("%sWorkflow is valid (%d task files).%s\n" % (blue, len(validator.files), off))
     else:
         out.append("%d error(s), %d warning(s).\n" % (errors, warnings))
+    if drift:
+        out.append("%sWarning:%s %s\n" % (yellow, off, drift))
     sys.stdout.write("".join(out))
     return status
+
 
 
 # ------------------------------------------------------------------- next
@@ -2183,7 +2680,11 @@ def spec_sections(wf, target_effort=None, root=None):
 
 
 def collect_queue(root, wf, target_effort=None):
-    """Gather queue state across the working tree and git branches."""
+    """Gather queue state across the working tree and (tracked mode) git branches.
+
+    In local docs mode the docs live on disk only: branch trees never carry
+    them, so no branch scanning informs the queue. A task counts as started
+    from its on-disk Status, or from a task branch existing at all."""
     tasks_dir, done_dir = os.path.join(wf, "tasks"), os.path.join(wf, "done")
     tree = tree_info(root)
     research = [] if target_effort else open_research(root, wf)
@@ -2196,7 +2697,7 @@ def collect_queue(root, wf, target_effort=None):
                 "waiting": 0, "integrating": [], "duplicates": [], "overlaps": [],
                 "unarchived": [], "ready_to_close": closeable,
                 "specs_without_tasks": unplanned, "resource_overlaps": [],
-                "stale_worktrees": stale}
+                "stale_worktrees": stale, "missing_proof": []}
     # Blockers archived under done/ are finished and never block.
     archived = set()
     for path in task_files(done_dir, root=root):
@@ -2233,6 +2734,10 @@ def collect_queue(root, wf, target_effort=None):
             effort = read_fields(path).get("effort")
         if effort:
             open_file_counts[effort] = open_file_counts.get(effort, 0) + 1
+    local_mode = docs_mode(wf) == "local"
+    # Branch names are still useful metadata in local mode (a task branch means
+    # someone started the task), but no docs are ever read from git trees:
+    # they live on disk only.
     all_refs = list_branch_refs(root)
     oid_by_ref = {}
     for refname, b_name, oid, is_local in all_refs:
@@ -2260,7 +2765,7 @@ def collect_queue(root, wf, target_effort=None):
     ancestor_cache = {}
 
     landed_main = set()
-    if main and current != main:
+    if not local_mode and main and current != main:
         _, main_oid = ref_oid(main)
         if main_oid:
             batch_done_by_commit(root, [main_oid], done_cache, tree_cache)
@@ -2277,7 +2782,7 @@ def collect_queue(root, wf, target_effort=None):
         for entry in worktree_entries(root)
         if (entry.get("branch") or "").startswith("refs/heads/")
     }
-    for effort, _, s_meta in all_spec_entries:
+    for effort, _, s_meta in (() if local_mode else all_spec_entries):
         integration = s_meta.get("integration branch").strip()
         if not integration or (integration.startswith("<") and integration.endswith(">")):
             continue
@@ -2391,10 +2896,15 @@ def collect_queue(root, wf, target_effort=None):
             base_oid_by_name[b_name] = b_oid
             other_branch_oids.append(b_oid)
 
-    if local_tasks:
+    if local_tasks and not local_mode:
         batch_done_by_commit(root, other_branch_oids, done_cache, tree_cache)
 
-    branch_status_cache = batch_branch_task_statuses(root, task_branch_candidates, done_cache)
+    if local_mode:
+        branch_status_cache = {}
+        for b_ref, b_name, _ in task_branch_candidates:
+            branch_status_cache[(b_ref, b_name)] = "active"
+    else:
+        branch_status_cache = batch_branch_task_statuses(root, task_branch_candidates, done_cache)
     finished_branches = {}
     live_branches = {}
     for b_ref, candidates in branches.items():
@@ -2410,7 +2920,7 @@ def collect_queue(root, wf, target_effort=None):
             live_branches[b_ref] = kept
 
     archived_branch = {}
-    if local_tasks:
+    if local_tasks and not local_mode:
         for _, b_name, oid, _ in all_refs:
             if b_name in skip_branches:
                 continue
@@ -2450,7 +2960,10 @@ def collect_queue(root, wf, target_effort=None):
     for path, name, number, meta, effort, status, ref, base_branch, complete, _ in local_tasks:
         title = meta.title or meta.get("task") or "Untitled"
         if complete:
-            unarchived.append((int(number), ref, title))
+            # Listed once, under "Checklist complete, not archived"; when it is
+            # in progress it is marked there instead of duplicated into the
+            # In progress section.
+            unarchived.append((int(number), ref, title, status))
 
         if ref in landed_main:
             started.append((STARTED_ORDER["landed"], int(number), ref, title, "landed", main, effort))
@@ -2469,8 +2982,14 @@ def collect_queue(root, wf, target_effort=None):
             elif ref in live_branches:
                 branch = live_branches[ref][0][1]
                 status = branch_status_cache[(ref, branch)]
-        if status in STARTED_ORDER:
+        if status in STARTED_ORDER and not complete:
             started.append((STARTED_ORDER[status], int(number), ref, title, status, branch, effort))
+            if status == "blocked":
+                blocked_count += 1
+            continue
+        if status in STARTED_ORDER:
+            # A complete in-progress task is listed once, under "Checklist
+            # complete, not archived", marked as in progress.
             if status == "blocked":
                 blocked_count += 1
             continue
@@ -2539,6 +3058,8 @@ def collect_queue(root, wf, target_effort=None):
                 "path": rel_path, "branch": branch_name, "files": files_list,
                 "resources": parse_resources(meta.get("resources")),
                 "start_command": "flow-implement " + ref}
+        if meta.get("executor"):
+            task["executor"] = meta.get("executor")
         ready.append((rank, int(number), len(ready), ref, task))
     ready.sort(key=lambda item: item[:3])
     started.sort(key=lambda item: (item[0], item[6], item[1]))
@@ -2560,19 +3081,71 @@ def collect_queue(root, wf, target_effort=None):
     duplicates = [(ref, sorted(names)) for ref, names in claims.items() if len(names) >= 2]
     duplicates.sort(key=lambda item: (-len(item[1]), item[0]))
     unarchived.sort(key=lambda item: (item[0], item[1]))
-    overlaps = compute_file_overlaps([item[4] for item in ready])
+    overlap_participants = [item[4] for item in ready]
+    # In-progress tasks join the overlap analysis with what they actually
+    # changed on their task branch, not just their declared Files: a ready
+    # task touching the same paths means a merge collision waiting to happen.
+    started_files = {}
+    for path, name, number, meta, effort, status, ref, base_branch, complete, _ in local_tasks:
+        if status not in ("active", "paused", "blocked"):
+            continue
+        files = list(parse_task_files_field(root, meta.get("files")))
+        started_files[ref] = files
+    for item in started:
+        st_order, st_number, st_ref, st_title, st_status, st_branch, st_effort = item
+        if st_status not in ("active", "paused", "blocked"):
+            continue
+        files = started_files.get(st_ref)
+        if files is None:
+            continue
+        branch_for_diff = st_branch
+        if branch_for_diff is None and current:
+            cur_m = TASK_BRANCH_RE.match(current)
+            if cur_m and task_ref(cur_m.group(1), norm_number(cur_m.group(2))) == st_ref:
+                branch_for_diff = "HEAD"
+        if branch_for_diff:
+            base_sha = ""
+            for path, name, number, meta, effort, status, ref, base_branch, complete, _ in local_tasks:
+                if ref == st_ref:
+                    base_sha = meta.get("base commit").strip()
+                    break
+            if base_sha and SHA_RE.match(base_sha):
+                diff = git_out(root, "diff", "--name-only", "%s...%s" % (base_sha, branch_for_diff))
+                if diff:
+                    for changed in diff.splitlines():
+                        changed = changed.strip()
+                        if changed and changed not in files:
+                            files.append(changed)
+        overlap_participants.append({"task": st_ref, "files": files})
+    overlaps = compute_file_overlaps(overlap_participants)
     resource_overlaps = compute_resource_overlaps([item[4] for item in ready])
     integrating_efforts = set(item["effort"] for item in integrating)
     closeable, unplanned = closeout_sections(spec_statuses, open_file_counts, done_counts,
                                              integrating_efforts)
+    # Cheap hygiene signal: archived tasks missing proof records, so a bypassed
+    # archive cannot stay silent forever (done/ problems are only warnings).
+    missing_proof = []
+    for path in task_files(done_dir, root=root):
+        if not TASK_FILE_RE.match(os.path.basename(path)):
+            continue
+        lines = read_lines(path)
+        meta = read_fields(path, lines=lines)
+        spike = meta.get("task type").strip().lower() == "spike"
+        if archive_proof_problems(visible_lines(lines), meta, spike=spike):
+            eff = read_fields(path).get("effort") or dir_effort(done_dir, path) or "none"
+            m = TASK_FILE_RE.match(os.path.basename(path))
+            missing_proof.append(task_ref(eff, norm_number(m.group(1))))
+
     return {"missing_tasks_dir": False, "tree": tree, "open_research": research,
             "ready": ready, "started": started, "stackable": stackable,
             "block_tasks": block_tasks, "block_numbers": block_numbers, "blockers": blockers,
             "task_count": task_count, "blocked_count": blocked_count, "waiting": waiting,
             "integrating": integrating, "duplicates": duplicates, "overlaps": overlaps,
-            "unarchived": [{"task": ref, "title": title} for _, ref, title in unarchived],
+            "unarchived": [{"task": ref, "title": title, "status": st or None}
+                           for _, ref, title, st in unarchived],
             "ready_to_close": closeable, "specs_without_tasks": unplanned,
-            "resource_overlaps": resource_overlaps, "stale_worktrees": stale}
+            "resource_overlaps": resource_overlaps, "stale_worktrees": stale,
+            "missing_proof": missing_proof}
 
 def next_activity(state):
     """True when `next` has anything to say; `--brief` stays silent only when nothing does."""
@@ -2593,6 +3166,8 @@ def json_sections(state, opts):
     out["resource_overlaps"] = state["resource_overlaps"]
     if opts["effort"] is None:
         out["stale_worktrees"] = state["stale_worktrees"]
+    if state.get("missing_proof"):
+        out["missing_proof"] = state["missing_proof"]
     return out
 
 
@@ -2606,7 +3181,11 @@ def text_sections(state, opts):
     if state["unarchived"]:
         out.append("Checklist complete, not archived (record proof, then workflow task archive):\n")
         for item in state["unarchived"]:
-            out.append("  %s %s\n" % (item["task"], item["title"]))
+            mark = " (in progress, this working tree)" if item.get("status") in ("active", "paused", "blocked") else ""
+            out.append("  %s %s%s\n" % (item["task"], item["title"], mark))
+    if state.get("missing_proof"):
+        out.append("%d archived task(s) lack proof records: run workflow validate --audit\n"
+                   % len(state["missing_proof"]))
     if state["ready_to_close"]:
         out.append("Ready to close (flow-close <effort>): %s\n" % ", ".join(state["ready_to_close"]))
     if state["specs_without_tasks"]:
@@ -2644,6 +3223,9 @@ def brief_sections(state):
             for item in state["resource_overlaps"]))
     if state["stale_worktrees"]:
         lines.append("Stale worktrees: %d\n" % len(state["stale_worktrees"]))
+    if state.get("missing_proof"):
+        lines.append("Missing proof: %d archived task(s) — run workflow validate --audit\n"
+                     % len(state["missing_proof"]))
     return lines
 
 
@@ -2657,6 +3239,7 @@ def cmd_next(args):
         sys.stderr.write("Error: no .workflow directory at %s; run 'workflow init' first\n" % root)
         return 1
     as_json = opts["format"] == "json"
+    share_local_docs(root)
     state = collect_queue(root, wf, opts["effort"])
     tree = state["tree"]
     header = tree_header(tree)
@@ -2673,7 +3256,11 @@ def cmd_next(args):
                 "%s [%s%s]" % (item[2], item[4], " @" + item[5] if item[5] else "")
                 for item in state["started"]))
         if state["ready"]:
-            ready_refs = [item[3] for item in state["ready"]]
+            ready_refs = [
+                "%s [Executor: %s]" % (item[3], item[4]["executor"])
+                if item[4].get("executor") else item[3]
+                for item in state["ready"]
+            ]
             lines.append("Ready (%d): %s\n" % (len(ready_refs), ", ".join(ready_refs)))
         if state["overlaps"]:
             lines.append("Overlaps: %s\n" % ", ".join(
@@ -2722,6 +3309,9 @@ def cmd_next(args):
                "tree": tree, "integrating": integrating,
                "duplicate_claims": [{"task": ref, "branches": names} for ref, names in shown_duplicates]}
         out.update(json_sections(state, opts))
+        drift = version_drift_line(root)
+        if drift:
+            out["version_drift"] = drift
         sys.stdout.write(json.dumps(out, ensure_ascii=False, separators=(",", ":")) + "\n")
         return 0
 
@@ -2773,6 +3363,8 @@ def cmd_next(args):
                     shown_goal_efforts.add(task["effort"])
                 if task.get("delivers"):
                     out.append("   %sDelivers:%s %s\n" % (dim, off, task["delivers"]))
+                if task.get("executor"):
+                    out.append("   %sExecutor:%s %s\n" % (dim, off, task["executor"]))
                 out.append("   %sCheck:%s %s\n" % (dim, off, task["check"]))
                 out.append("   Start: flow-implement %s\n" % ref)
             if overlaps:
@@ -2800,6 +3392,9 @@ def cmd_next(args):
         out.append("Several branches claim one task (keep one; rename retries to "
                    "attempt/<effort>-<NN>): %s\n" % ", ".join(
                        "%s (%d)" % (ref, len(names)) for ref, names in shown_duplicates))
+    drift = version_drift_line(root)
+    if drift:
+        out.append("Warning: %s\n" % drift)
     sys.stdout.write("".join(out))
     return 0
 
@@ -2807,16 +3402,22 @@ def cmd_next(args):
 TASK_USAGE = """workflow task - manage task lifecycle state transitions
 
 Usage: workflow task start <task>
-       workflow task archive <task>
-       workflow task land <task> [--cleanup]
+       workflow task show <task>
+       workflow task archive <task> [--format text|json]
+       workflow task land <task> [--cleanup] [--format text|json]
        workflow task <subcommand> --help
 
 Subcommands:
   start    record current HEAD as Base commit, set Status: active,
            and update matching spec to in progress
+  show     read-only: print a task's fields, Status, proof lines, and
+           whether `task archive` would pass now
   archive  verify checkboxes and task proof, remove Status and Base branch,
            move task to .workflow/done/<effort>/, and validate
   land     atomically merge an archived task branch onto its target branch
+
+No subcommand ever commits; file moves and field edits are working-tree
+changes you commit yourself.
 """
 
 TASK_START_USAGE = """workflow task start - activate a task and record base commit
@@ -2829,6 +3430,9 @@ Warns (without failing) when uncommitted files outside .workflow/ sit at the
 Base commit, since flow-verify will review them as part of the task.
 <task> can be <effort>/<NN>, <effort>/<NN>-<slug>.md, or a task file path.
 A bare <NN> works when unambiguous across efforts.
+
+Side effects: edits the task file (Base commit, Status) and the spec Status.
+Never commits.
 """
 
 TASK_ARCHIVE_USAGE = """workflow task archive - archive a completed task
@@ -2844,6 +3448,23 @@ Removes Status and Base branch, moves the task to .workflow/done/<effort>/,
 removes an emptied tasks/<effort>/ directory, validates the resulting
 repository state, and prints the flow-close hint when it archived the
 effort's last open task. Refuses to overwrite existing archives.
+<task> can be <effort>/<NN>, <effort>/<NN>-<slug>.md, or a task file path.
+A bare <NN> works when unambiguous across efforts.
+
+Side effects: removes the Status and Base branch fields in the archived copy,
+moves the file into done/, and in local docs mode records the archive in
+.workflow/done/.ledger. Never commits. --format json prints one machine-
+readable object on stdout; exit codes are unchanged.
+"""
+
+TASK_SHOW_USAGE = """workflow task show - inspect one task, read-only
+
+Usage: workflow task show <task> [--format text|json]
+
+Prints the resolved path (open under tasks/ or archived under done/), the
+task's header fields, its Status, the proof lines found in ## Progress, and
+whether `workflow task archive` would pass now, with the same problem list
+archive prints. Changes nothing.
 <task> can be <effort>/<NN>, <effort>/<NN>-<slug>.md, or a task file path.
 A bare <NN> works when unambiguous across efforts.
 """
@@ -2864,7 +3485,13 @@ and commit) or from the target branch when a unique local branch
 Options:
   --cleanup   Remove the task worktree (when cwd is outside it) and delete the
               merged task branch
+  --format TYPE  Output text (default) or one JSON object on stdout;
+              exit codes are unchanged
   -h, --help  Show this help
+
+When the merge in the target worktree fails, the merge is aborted so the
+target is clean again; merge the target into the task branch, rerun Check,
+and retry.
 """
 
 
@@ -3235,6 +3862,7 @@ def update_matching_spec_for_start(root, effort):
 
 def task_start(task_arg):
     root = project_root()
+    share_local_docs(root)
     wf = os.path.join(root, ".workflow")
     if not os.path.isdir(wf):
         sys.stderr.write("Error: no .workflow directory at %s; run 'workflow init' first\n" % root)
@@ -3329,18 +3957,34 @@ def dirty_paths_outside_workflow(root):
     return count
 
 
-def task_archive(task_arg):
+def task_archive(task_arg, fmt="text"):
     root = project_root()
+    share_local_docs(root)
     wf = os.path.join(root, ".workflow")
     if not os.path.isdir(wf):
         sys.stderr.write("Error: no .workflow directory at %s; run 'workflow init' first\n" % root)
         return 1
 
+
+    def jout(ok, error=None, problems=None, extra=None, ref=None):
+        if fmt != "json":
+            return
+        obj = {"ok": ok, "task": ref or task_arg, "action": "archive"}
+        if error:
+            obj["error"] = error
+        if problems is not None:
+            obj["problems"] = problems
+        if extra:
+            obj.update(extra)
+        sys.stdout.write(json.dumps(obj, ensure_ascii=False, separators=(",", ":")) + "\n")
+
     try:
         task_path, effort, number = resolve_task_file(root, task_arg)
     except ValueError as e:
+        jout(False, error=str(e))
         sys.stderr.write("Error: %s\n" % str(e))
         return 1
+    ref = task_ref(effort, number)
 
     if not effort or not SLUG_RE.match(effort):
         sys.stderr.write("Error: invalid effort slug '%s'\n" % effort)
@@ -3364,11 +4008,25 @@ def task_archive(task_arg):
     meta = read_fields(task_path, lines=lines)
     is_spike = meta.get("task type").strip().lower() == "spike"
     problems = archive_proof_problems(shown, meta, spike=is_spike)
+    review = progress_proofs(shown)["review"]
+    if not problems and review and review["value"]:
+        outcome, _detail = review_outcome(review["value"])
+        if outcome == "blocked":
+            problems.append((review["line"], "archived with Review: blocked",
+                             "Fix the findings and re-review, record the user's waiver as "
+                             "`Review: waived — <finding>; user, <YYYY-MM-DD>`, or keep the "
+                             "task open with `Status: blocked` and a ## Blocked section "
+                             "(flow-break amend) instead of archiving."))
     if problems:
+        rel = os.path.relpath(task_path, root)
+        jout(False, error="proof gate failed",
+             problems=[{"file": rel, "line": ln, "message": msg, "fix": fix}
+                       for ln, msg, fix in problems])
         for line, message, fix in problems:
-            sys.stderr.write("Error: %s:%d: %s\n" % (os.path.relpath(task_path, root), line, message))
+            sys.stderr.write("Error: %s:%d: %s\n" % (rel, line, message))
             sys.stderr.write("  Fix: %s\n" % fix)
         return 1
+
 
     done_dir = os.path.join(wf, "done")
     if os.path.exists(done_dir) and not is_subpath(done_dir, wf):
@@ -3454,16 +4112,44 @@ def task_archive(task_arg):
             pass
 
         all_fail_issues = [i for i in validator.issues if i["severity"] == "ERROR" or i["file"] == dest_rel]
+        jout(False, error="validation failed after archiving",
+             problems=[{"file": item["file"], "line": item["line"],
+                        "message": item["message"], "fix": item["suggestion"]}
+                       for item in all_fail_issues])
         sys.stderr.write("Error: validation failed after archiving task (%d error(s)):\n" % len(all_fail_issues))
         for item in all_fail_issues:
             sys.stderr.write("  %s:%d: %s\n    Fix: %s\n" % (
                 item["file"], item["line"], item["message"], item["suggestion"]))
         return 1
 
-    ref = task_ref(effort, number)
-    sys.stdout.write("Archived task %s to %s\n" % (ref, os.path.relpath(dest_path, root)))
-    if effort_ready_to_close(wf, effort):
-        sys.stdout.write("Last open task of %s: run flow-close %s\n" % (effort, effort))
+    if docs_mode(wf) == "local":
+        try:
+            ledger_record(root, wf, dest_rel)
+        except OSError as e:
+            # An archive the ledger cannot record would error on the next
+            # validate as a manual move; fail the archive and put the task
+            # back instead.
+            try:
+                if os.path.exists(dest_path):
+                    os.remove(dest_path)
+            except OSError:
+                pass
+            try:
+                os.makedirs(task_parent, exist_ok=True)
+                replace_file_atomically(task_path, original_content, mode=source_mode)
+            except OSError:
+                pass
+            msg = "failed to record the archive in .workflow/done/.ledger: %s" % e
+            sys.stderr.write("Error: %s\n" % msg)
+            jout(False, error=msg, ref=ref)
+            return 1
+    archived_rel = os.path.relpath(dest_path, root)
+    closing = effort_ready_to_close(wf, effort)
+    jout(True, extra={"archived_to": archived_rel, "effort_close_ready": closing}, ref=ref)
+    if fmt != "json":
+        sys.stdout.write("Archived task %s to %s\n" % (ref, archived_rel))
+        if closing:
+            sys.stdout.write("Last open task of %s: run flow-close %s\n" % (effort, effort))
     return 0
 
 
@@ -3565,12 +4251,90 @@ def resolve_archived_task_file(root, arg):
     raise ValueError("task '%s' not found under .workflow/done" % arg)
 
 
-def task_land(task_arg, cleanup=False):
+def task_show(task_arg, fmt="text"):
+    """Read-only inspection: resolved path, fields, proofs, archive readiness."""
     root = project_root()
+    share_local_docs(root)
     wf = os.path.join(root, ".workflow")
     if not os.path.isdir(wf):
         sys.stderr.write("Error: no .workflow directory at %s; run 'workflow init' first\n" % root)
         return 1
+
+    path = effort = number = None
+    archived = False
+    try:
+        path, effort, number = resolve_task_file(root, task_arg)
+    except ValueError as open_err:
+        try:
+            path, effort, number = resolve_archived_task_file(root, task_arg)
+            archived = True
+        except ValueError:
+            sys.stderr.write("Error: %s\n" % str(open_err))
+            return 1
+
+    ref = task_ref(effort, number)
+    lines = read_lines(path)
+    shown = visible_lines(lines)
+    meta = read_fields(path, lines=lines)
+    is_spike = meta.get("task type").strip().lower() == "spike"
+    problems = [] if archived else archive_proof_problems(shown, meta, spike=is_spike)
+    proofs = progress_proofs(shown)
+    rel = os.path.relpath(path, root).replace(os.sep, "/")
+
+    if fmt == "json":
+        obj = {"ok": not problems, "task": ref, "action": "show", "path": rel,
+               "archived": archived, "status": meta.get("status") or None,
+               "fields": {k: v for k, v in sorted(meta.field.items())},
+               "proofs": {k: (p["value"] if p else None) for k, p in sorted(proofs.items())},
+               "archive_ready": not problems,
+               "problems": [{"file": rel, "line": ln, "message": msg, "fix": fix}
+                            for ln, msg, fix in problems]}
+        sys.stdout.write(json.dumps(obj, ensure_ascii=False, separators=(",", ":")) + "\n")
+        return 0
+
+    out = ["%s (%s, %s)\n" % (ref, rel, "archived" if archived else "open")]
+    title = meta.title or meta.get("task") or "Untitled"
+    out.append("Title: %s\n" % title)
+    for key in sorted(meta.field):
+        out.append("%s: %s\n" % (key.capitalize(), meta.field[key]))
+    if not meta.field.get("status"):
+        out.append("Status: (none — not started)\n")
+    out.append("Proof lines:\n")
+    for key in ("check after", "check waived", "review"):
+        proof = proofs[key]
+        if proof and proof["value"]:
+            out.append("  %s: %s (line %d)\n" % (key, proof["value"], proof["line"]))
+        else:
+            out.append("  %s: (missing)\n" % key)
+    if archived:
+        out.append("Already archived; the archive gate no longer applies.\n")
+    elif problems:
+        out.append("task archive would fail now:\n")
+        for ln, msg, fix in problems:
+            out.append("  %s:%d: %s\n    Fix: %s\n" % (rel, ln, msg, fix))
+    else:
+        out.append("task archive would pass now.\n")
+    sys.stdout.write("".join(out))
+    return 0
+
+
+def task_land(task_arg, cleanup=False, fmt="text"):
+    root = project_root()
+    share_local_docs(root)
+    wf = os.path.join(root, ".workflow")
+    if not os.path.isdir(wf):
+        sys.stderr.write("Error: no .workflow directory at %s; run 'workflow init' first\n" % root)
+        return 1
+
+    def jout(ok, error=None, extra=None, ref=None):
+        if fmt != "json":
+            return
+        obj = {"ok": ok, "task": ref or task_arg, "action": "land"}
+        if error:
+            obj["error"] = error
+        if extra:
+            obj.update(extra)
+        sys.stdout.write(json.dumps(obj, ensure_ascii=False, separators=(",", ":")) + "\n")
 
     ok_git, in_wt = git_result(root, "rev-parse", "--is-inside-work-tree")
     if not ok_git or in_wt.strip() != "true":
@@ -3598,6 +4362,8 @@ def task_land(task_arg, cleanup=False):
     effort = number = title = None
     spec_meta = None
 
+    local_mode = docs_mode(wf) == "local"
+
     try:
         done_path, effort, number = resolve_archived_task_file(root, task_arg)
         ref = task_ref(effort, number)
@@ -3611,17 +4377,56 @@ def task_land(task_arg, cleanup=False):
                 sys.stderr.write("Error: task %s is both archived (%s) and still open (%s); remove the duplicate first\n"
                                  % (ref, os.path.relpath(done_path, root), os.path.relpath(p, root)))
                 return 1
-        source_oid = (git_out(root, "rev-parse", "--verify", "HEAD^{commit}") or "").strip()
-        if not source_oid:
-            sys.stderr.write("Error: cannot determine HEAD commit\n")
-            return 1
-        source_branch = current
-        source_wt = root
         meta = read_fields(done_path)
         title = meta.title or meta.get("task") or "Untitled"
         spec_path = os.path.join(wf, "specs", effort + ".md")
         if os.path.isfile(spec_path):
             spec_meta = read_fields(spec_path)
+        if local_mode:
+            # Nothing about the docs comes from git trees in local mode: the
+            # archive is on disk, so the source is the task branch itself —
+            # found by name, or the current branch inside the task worktree.
+            cur_match = TASK_BRANCH_RE.match(current) if current else None
+            if cur_match and cur_match.group(1) == effort and norm_number(cur_match.group(2)) == number:
+                source_branch = current
+                source_oid = (git_out(root, "rev-parse", "--verify", "HEAD^{commit}") or "").strip()
+                source_wt = root
+            else:
+                found = []
+                listing = git_out(root, "for-each-ref", "--format=%(refname:short)\t%(objectname)",
+                                  "refs/heads/%s/" % effort) or ""
+                for row in listing.splitlines():
+                    if "\t" not in row:
+                        continue
+                    b_name, b_oid = row.split("\t", 1)
+                    bm = TASK_BRANCH_RE.match(b_name)
+                    if bm and bm.group(1) == effort and norm_number(bm.group(2)) == number:
+                        found.append((b_name, b_oid.strip()))
+                if len(found) > 1:
+                    sys.stderr.write("Error: multiple local branches match %s: %s\n"
+                                     % (ref, ", ".join(b for b, _ in found)))
+                    jout(False, error="multiple source branches", ref=ref)
+                    return 1
+                if found:
+                    source_branch, source_oid = found[0]
+                    source_wt = wt_by_branch.get(source_branch)
+                else:
+                    sys.stderr.write("Error: no task branch <%s/%02d-<slug>> exists for %s; "
+                                     "land it from the task worktree or name the branch after the task\n"
+                                     % (effort, int(number), ref))
+                    jout(False, error="no task branch", ref=ref)
+                    return 1
+            if not source_oid:
+                sys.stderr.write("Error: cannot determine the source commit\n")
+                jout(False, error="no source commit", ref=ref)
+                return 1
+        else:
+            source_oid = (git_out(root, "rev-parse", "--verify", "HEAD^{commit}") or "").strip()
+            if not source_oid:
+                sys.stderr.write("Error: cannot determine HEAD commit\n")
+                return 1
+            source_branch = current
+            source_wt = root
     except ValueError as done_err:
         try:
             _, effort, number = resolve_task_file(root, task_arg)
@@ -3738,7 +4543,9 @@ def task_land(task_arg, cleanup=False):
                 if (entry.get("branch") or "").startswith("refs/heads/")
             }
             if is_ancestor_commit(root, source_oid, target_oid, {}):
-                sys.stdout.write("Task %s is already landed on %s (%s)\n" % (ref, target, target_oid[:10]))
+                jout(True, extra={"target": target, "merge": target_oid, "already": True}, ref=ref)
+                if fmt != "json":
+                    sys.stdout.write("Task %s is already landed on %s (%s)\n" % (ref, target, target_oid[:10]))
             else:
                 if not is_ancestor_commit(root, target_oid, source_oid, {}):
                     sys.stderr.write("Error: target branch '%s' has commits not in '%s'; "
@@ -3762,8 +4569,17 @@ def task_land(task_arg, cleanup=False):
                     )
                     if proc.returncode != 0:
                         detail = (proc.stderr or proc.stdout or "").strip()
-                        sys.stderr.write("Error: failed to merge into %s%s\n"
-                                         % (target, (": " + detail) if detail else ""))
+                        # Never leave a half-merged MERGE_HEAD behind: abort so
+                        # the target worktree is clean again, and say how to
+                        # move forward.
+                        subprocess.run(["git", "-C", target_wt, "merge", "--abort"],
+                                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                        msg = ("failed to merge into %s%s; the merge was aborted and %s is clean. "
+                               "Merge %s into the task branch %s, rerun Check, and retry."
+                               % (target, (": " + detail) if detail else "", target_wt,
+                                  target, source_branch or source_oid[:10]))
+                        sys.stderr.write("Error: %s\n" % msg)
+                        jout(False, error=msg, ref=ref)
                         return 1
                     merge_oid = (git_out(target_wt, "rev-parse", "HEAD") or "").strip()
                 else:
@@ -3788,7 +4604,9 @@ def task_land(task_arg, cleanup=False):
                         sys.stderr.write("Error: failed to update %s%s\n"
                                          % (target, (": " + detail) if detail else ""))
                         return 1
-                sys.stdout.write("Landed task %s onto %s (%s)\n" % (ref, target, merge_oid[:10]))
+                jout(True, extra={"target": target, "merge": merge_oid}, ref=ref)
+                if fmt != "json":
+                    sys.stdout.write("Landed task %s onto %s (%s)\n" % (ref, target, merge_oid[:10]))
 
             if cleanup:
                 if source_wt:
@@ -3837,7 +4655,9 @@ def cmd_task(args):
         return 0 if args else 2
 
     subcommand = args[0]
-    sub_args = args[1:]
+    sub_args = [a for a in args[1:] if a != "--no-color"]
+    if len(sub_args) != len(args) - 1:
+        os.environ["NO_COLOR"] = "1"
 
     if subcommand in ("-h", "--help"):
         sys.stdout.write(TASK_USAGE)
@@ -3864,10 +4684,67 @@ def cmd_task(args):
         if sub_args[0] in ("-h", "--help"):
             sys.stdout.write(TASK_ARCHIVE_USAGE)
             return 0
-        if len(sub_args) > 1:
-            sys.stderr.write("Error: unexpected extra argument: %s\n" % sub_args[1])
+        fmt = "text"
+        task_arg = None
+        i = 0
+        while i < len(sub_args):
+            arg = sub_args[i]
+            if arg == "--format":
+                if i + 1 >= len(sub_args):
+                    return usage_error("--format requires text or json", "")
+                fmt = sub_args[i + 1]
+                i += 1
+            elif arg.startswith("--format="):
+                fmt = arg[len("--format="):]
+            elif arg.startswith("-") and task_arg is None:
+                return usage_error("unknown option: %s" % arg, TASK_ARCHIVE_USAGE)
+            elif task_arg is None:
+                task_arg = arg
+            else:
+                return usage_error("unexpected extra argument: %s" % arg, TASK_ARCHIVE_USAGE)
+            i += 1
+        if fmt not in ("text", "json"):
+            return usage_error("invalid format: %s (use text or json)" % fmt, "")
+        if not task_arg:
+            sys.stderr.write("Error: missing task argument\n")
+            sys.stderr.write(TASK_ARCHIVE_USAGE)
             return 2
-        return task_archive(sub_args[0])
+        return task_archive(task_arg, fmt=fmt)
+
+    if subcommand == "show":
+        if not sub_args:
+            sys.stderr.write("Error: missing task argument\n")
+            sys.stderr.write(TASK_SHOW_USAGE)
+            return 2
+        if sub_args[0] in ("-h", "--help"):
+            sys.stdout.write(TASK_SHOW_USAGE)
+            return 0
+        fmt = "text"
+        task_arg = None
+        i = 0
+        while i < len(sub_args):
+            arg = sub_args[i]
+            if arg == "--format":
+                if i + 1 >= len(sub_args):
+                    return usage_error("--format requires text or json", "")
+                fmt = sub_args[i + 1]
+                i += 1
+            elif arg.startswith("--format="):
+                fmt = arg[len("--format="):]
+            elif arg.startswith("-") and task_arg is None:
+                return usage_error("unknown option: %s" % arg, TASK_SHOW_USAGE)
+            elif task_arg is None:
+                task_arg = arg
+            else:
+                return usage_error("unexpected extra argument: %s" % arg, TASK_SHOW_USAGE)
+            i += 1
+        if fmt not in ("text", "json"):
+            return usage_error("invalid format: %s (use text or json)" % fmt, "")
+        if not task_arg:
+            sys.stderr.write("Error: missing task argument\n")
+            sys.stderr.write(TASK_SHOW_USAGE)
+            return 2
+        return task_show(task_arg, fmt=fmt)
 
     if subcommand == "land":
         if not sub_args:
@@ -3875,24 +4752,37 @@ def cmd_task(args):
             sys.stderr.write(TASK_LAND_USAGE)
             return 2
         cleanup = False
+        fmt = "text"
         task_arg = None
-        for arg in sub_args:
+        i = 0
+        while i < len(sub_args):
+            arg = sub_args[i]
             if arg in ("-h", "--help"):
                 sys.stdout.write(TASK_LAND_USAGE)
                 return 0
             if arg == "--cleanup":
                 cleanup = True
-            elif arg.startswith("-"):
+            elif arg == "--format":
+                if i + 1 >= len(sub_args):
+                    return usage_error("--format requires text or json", "")
+                fmt = sub_args[i + 1]
+                i += 1
+            elif arg.startswith("--format="):
+                fmt = arg[len("--format="):]
+            elif arg.startswith("-") and task_arg is None:
                 return usage_error("unknown option: %s" % arg, TASK_LAND_USAGE)
             elif task_arg is None:
                 task_arg = arg
             else:
                 return usage_error("unexpected extra argument: %s" % arg, TASK_LAND_USAGE)
+            i += 1
+        if fmt not in ("text", "json"):
+            return usage_error("invalid format: %s (use text or json)" % fmt, "")
         if not task_arg:
             sys.stderr.write("Error: missing task argument\n")
             sys.stderr.write(TASK_LAND_USAGE)
             return 2
-        return task_land(task_arg, cleanup=cleanup)
+        return task_land(task_arg, cleanup=cleanup, fmt=fmt)
 
     sys.stderr.write("Error: unknown task subcommand: %s\n" % subcommand)
     sys.stderr.write(TASK_USAGE)
@@ -3905,8 +4795,9 @@ MAIN_USAGE = """workflow-core.py %s - validate, queue and task lifecycle for the
 Usage: workflow-core.py validate [--strict] [--audit] [--staged] [--format text|json] [--no-color]
        workflow-core.py next [--effort SLUG] [--all] [--brief] [--format text|json] [--no-color]
        workflow-core.py task start <task>
-       workflow-core.py task archive <task>
-       workflow-core.py task land <task> [--cleanup]
+       workflow-core.py task show <task> [--format text|json]
+       workflow-core.py task archive <task> [--format text|json]
+       workflow-core.py task land <task> [--cleanup] [--format text|json]
        workflow-core.py <command> --help
 """ % VERSION
 
@@ -3922,6 +4813,18 @@ def main(argv):
         return cmd_next(args)
     if command == "task":
         return cmd_task(args)
+    if command == "seed-ledger":
+        # Internal: `workflow update --local-docs` runs this when a project
+        # switches to local mode, to grandfather the archives already present.
+        root = project_root()
+        wf = os.path.join(root, ".workflow")
+        if os.path.isdir(wf):
+            try:
+                seed_ledger_if_empty(wf, root)
+            except OSError as e:
+                sys.stderr.write("Error: could not write .workflow/done/.ledger: %s\n" % e)
+                return 1
+        return 0
     if command == "pulse":
         sys.stderr.write("workflow pulse was removed: run 'workflow next --brief'\n")
         return 2

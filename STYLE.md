@@ -3,8 +3,10 @@
 For human-facing text: chat, specs, commits, UI copy, and comments.
 Precedence: user instruction → `.workflow/standards.md` and repo conventions → `CONVENTIONS.md` → `STYLE.md`.
 
+Product-facing docs (README, release notes, UI copy) carry no defensive caveats, no pinned version numbers that will rot, and no implementation detail the reader did not ask for.
+
 ## Language and tone
-- **Match language:** reply in the user's language and keep each document in one language. Identifiers, paths, commands, APIs, and validated field names stay in English; use terms from `.workflow/glossary.md`.
+- **Match language:** reply in the language of the user's latest message — including after long tool runs that end in another language's output — and keep each document in one language. Identifiers, paths, commands, APIs, and validated field names stay in English; use terms from `.workflow/glossary.md`.
 - **Plain, literal phrasing:** cut empty hedging adverbs (`"perhaps"`, `"might"`, `"可能可以考虑"`) while keeping genuine uncertainty explicit.
 - **No filler rhetoric:** replace idioms, throat-clearing openers (`"值得注意的是"`, `"It is worth noting"`), binary-contrast clichés (`"It's not X, it's Y"` / `"不是 A，而是 B"`), and buzzwords (`"leverage"`, `"赋能"`) with literal facts and actions.
 - **Matter-of-fact errors:** never use `"Uh oh"`, `"Oops"`, apologies, or `"There seems to be an issue"`. State location, cause, and fix (`auth.spec.ts:42: expected 200, got 401 — missing Authorization header; add Bearer token`).

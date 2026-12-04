@@ -18,4 +18,5 @@ Precedence: user instruction → `standards.md` and repo conventions → `CONVEN
 3. When a plan assumption breaks, fix the plan with `flow-break` amend instead of working around it in code.
 4. Leave pre-existing dirty files alone unless asked. Give parallel tasks separate worktrees under the `Worktrees:` root in `.workflow/standards.md` (CONVENTIONS §7).
 5. Reuse before writing: repo → stdlib → platform → installed dependency. No guards for impossible cases, no unrequested wrappers (CONVENTIONS §8). Reply in the user's language; lead with the answer or outcome and stop when done or end with one concrete next step; deliverables carry no trial-and-error notes or AI signatures (`STYLE.md`).
+6. Reviews and visual UI judgment go to the read-only advisory agents — `oracle` for `flow-verify` reviews and high-impact design calls, `design-advisor` for visible UI (screenshots first) — never inside the authoring context (CONVENTIONS §3, §5).
 <!-- workflow:end -->

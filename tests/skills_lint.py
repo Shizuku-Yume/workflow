@@ -30,7 +30,7 @@ REMOVED = ['workflow tasks', 'workflow deps', 'workflow decisions', 'workflow ef
            'effort create', 'effort complete', '.workflow/efforts', 'thinking.md',
            'phase-boundaries.md', 'merge-strategy.md', 'spike-tasks.md', 'flow-map',
            'flow-help', 'flow-what', 'workflow-process', 'retrospective.md',
-           'maps/', 'open_maps']
+           'maps/', 'open_maps', 'workflow-reviewer', 'security-reviewer']
 
 passed = failed = 0
 
@@ -352,6 +352,61 @@ def check_malformed_template_detection():
     if failed == initial:
         ok('linter rules detect malformed spec and closeout template syntax')
 
+# Files shipped as prose rules: skills, entry points, and rule docs. Templates under
+# .workflow/ are project-owned fill-ins, not routing prose.
+def agent_prose_targets():
+    targets = [CONVENTIONS, ROOT / 'STYLE.md'] + sorted((ROOT / 'skills').glob('*/SKILL.md'))
+    for name in ('AGENTS.md', 'CLAUDE.md'):
+        candidate = ROOT / 'templates/project' / name
+        if candidate.is_file():
+            targets.append(candidate)
+    return targets
+
+
+def check_agent_references():
+    """Every advisory agent the routing names ships in templates/project/.agents/agents/."""
+    shipped = {path.stem for path in (ROOT / 'templates/project/.agents/agents').glob('*.md')}
+    initial = failed
+    for path in agent_prose_targets():
+        for number, text in enumerate(lines(path), 1):
+            for match in re.finditer(r'`(oracle|design-advisor)`', text):
+                if match[1] not in shipped:
+                    fail(path, number, f'names agent {match[1]!r} with no .agents/agents/{match[1]}.md template')
+    for name in sorted(shipped):
+        if name not in ('oracle', 'design-advisor'):
+            referenced = any(re.search(r'(?<![\w-])' + re.escape(name) + r'(?![\w-])', path.read_text(encoding='utf-8'))
+                             for path in agent_prose_targets())
+            if not referenced:
+                fail(CONVENTIONS, 1, f'shipped agent {name!r} is never routed in skills or CONVENTIONS.md')
+    if failed == initial:
+        ok(f'advisory agents routed in prose match the {len(shipped)} shipped agent templates')
+
+# Agent templates install into every harness: frontmatter keys and tool names
+# stay in the portable subset; harness-specific model roles or tools break the others.
+AGENT_KEYS = {'name', 'description', 'tools'}
+AGENT_TOOLS = {'read', 'grep', 'glob', 'bash'}
+
+def check_agent_portability():
+    initial = failed
+    paths = sorted((ROOT / 'templates/project/.agents/agents').glob('*.md'))
+    for path in paths:
+        text = lines(path)
+        if not text or text[0] != '---':
+            fail(path, 1, 'agent template must open with --- frontmatter')
+            continue
+        for number, line in enumerate(text[1:], 2):
+            if line == '---':
+                break
+            key, _, value = line.partition(':')
+            if key not in AGENT_KEYS:
+                fail(path, number, f'non-portable frontmatter key {key!r}; keep to {sorted(AGENT_KEYS)}')
+            elif key == 'tools':
+                extra = {t.strip() for t in value.split(',') if t.strip()} - AGENT_TOOLS
+                if extra:
+                    fail(path, number, f'non-portable tools {sorted(extra)}; keep to {sorted(AGENT_TOOLS)}')
+    if failed == initial:
+        ok(f'{len(paths)} agent templates use only portable frontmatter and tools')
+
 # Extract the live fenced blocks, retaining original line numbers for diagnostics.
 def example(path, start):
     blocks = []
@@ -488,13 +543,14 @@ def roundtrips(tmp):
         'commit-sha': base, 'observable behavior': 'README documents the demonstrated behavior',
         'where work happens': 'README.md', 'spec sections, glossary terms, files': 'README.md',
         'command': 'git status --short', 'result that means it works': 'working tree status is displayed',
+        'passes or fails at step': 'passes',
         'acceptance point': 'The demonstrated behavior is documented', 'check IDs': 'W1',
         'Filled in after spike': 'Spike findings have been recorded below.',
         'Option': 'Alternative SQLite design',
         'command or action, and the passing result': 'git status --short shows clean tree',
         'YYYY-MM-DD': '2026-11-03',
         'who accepted': 'user',
-        'what shipped, with W-check results': 'Observable behavior verified; W1 and W2 passed.',
+        'what shipped, with W-check results; then one line per task: ref, Check result, Review outcome, base SHA': 'Observable behavior verified; W1 and W2 passed. demo/01 — Check passed, Review passed, base recorded.',
         'notable decisions or plan changes, or None': 'None',
         'open technical-debt.md items or follow-up tasks, or None': 'None',
         'tasks, or None': 'None',
@@ -649,6 +705,8 @@ def main():
     check_spec_template_syntax()
     check_closeout_template_syntax()
     check_malformed_template_detection()
+    check_agent_references()
+    check_agent_portability()
     with tempfile.TemporaryDirectory() as tmp:
         roundtrips(Path(tmp).resolve())
     print(f'\n{passed} passed; {failed} failed')

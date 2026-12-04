@@ -3,6 +3,122 @@
 What changed in each version and what an existing project has to do about it.
 Usage lives in the README and in `--help`.
 
+## 2.13.0
+
+### Upgrade
+
+Run `npm install --global @shizuku-yume/workflow`, then on the main branch with a
+clean tree run:
+
+```sh
+workflow update   # add --force if managed files were edited locally and you want the refreshed copies
+git add .workflow .agents AGENTS.md && git commit   # plus .claude CLAUDE.md if used
+```
+
+Merge the main branch into active branches and worktrees so every environment uses the
+updated rules and CLI.
+
+- The bundled review agents changed: `workflow-reviewer` and `security-reviewer` are
+  replaced by two read-only advisory agents, `oracle` (requirements, proof, code
+  quality, trust boundaries, design calls) and `design-advisor` (visible UI).
+  `workflow update` installs the new files and prunes the old managed copies; delete
+  any locally kept copies of the old agents by hand.
+- **If the project's root `.gitignore` ignores `.workflow/` or `.agents/` as a whole:**
+  remove those lines first, then run `workflow update --local-docs`. The shared set
+  (rules, skills, CLI, `standards.md`, `AGENTS.md`, `.agents/`) becomes committable
+  again while the development docs stay local through the generated allowlist
+  `.workflow/.gitignore`; run `git rm -r --cached` on any local doc path that is
+  already tracked, and commit the shared set. The archive ledger seeds itself from
+  the done/ tasks present at the switch. Keep a backup before checking out commits
+  from before the switch, and never run `git clean -x` inside a linked worktree —
+  the shared queue there is a symlink into the main checkout.
+- `standards.md` gains three optional lines: `Docs: tracked | local` (written by
+  `init`/`update --local-docs`), `Gates:` (project-wide check commands every task
+  passes before landing), and `Design:` (design-system sources for UI work).
+- Projects that patched `.workflow/bin/workflow-core.py` to add an `Executor:` field:
+  the field is now upstream, so run `workflow update --force` to replace the patched
+  copy (`update` skips an edited CLI otherwise).
+
+### Changes
+
+- **Advisory agents replace the bundled reviewers (`CONVENTIONS §3, §5`, `flow-verify`)**:
+  - `oracle` runs every `flow-verify` review: the workflow-specific checklist that
+    lived in `workflow-reviewer.md`/`security-reviewer.md` (requirements & proof,
+    docs hygiene, code quality, trust-boundary checks) now travels in the review
+    brief `flow-verify` hands it, since the agent files are zero-shot and
+    project-agnostic. The same agent covers trust-boundary review, `flow-close`
+    effort review, small changes at trust boundaries, unresolved high-impact design
+    calls in `flow-grill`/`flow-spec`, and the replan when a Check fails twice with
+    no clear cause.
+  - `design-advisor` reviews any change to visible UI once the implementer has saved
+    screenshots tagged with the flow step to the Evidence directory (it never
+    captures evidence itself); it runs in parallel with `oracle` in `flow-verify`,
+    sets visual direction in `flow-grill`/`flow-spec`, and reviews the final screens
+    of a UI effort in `flow-close`. Findings that break the `Design:` sources in
+    `standards.md` are blocking.
+  - Fallback when the host has no agent by that name: the host's review/advisor role
+    or a fresh read-only subagent with `.agents/agents/<name>.md` as its brief.
+    `Review: skipped — <agent tried>: <error>` is valid only after a spawn attempt
+    failed. Canonical pass line: `Review: pass (base <sha>, reviewer oracle)`.
+  - Blocking scope rule: blocking only for problems the diff introduces or the
+    task's acceptance explicitly covers; pre-existing defects are nonblocking and
+    go to `technical-debt.md`. A blocking finding that shows a plan or design
+    assumption is false goes to replan, never to a waiver. Review rounds are counted
+    mechanically by `Review: blocked` lines; in unattended runs the second one means
+    `Status: blocked`, never a third round.
+- **Local docs mode (`Docs: local`)**: `standards.md` carries the mode; the CLI keeps
+  the shared set (`.workflow/bin`, rules, `standards.md`, `.workflow/.gitignore`,
+  `.agents/`, `AGENTS.md`) committed and everything else under `.workflow/` local
+  through an allowlist `.workflow/.gitignore`. Linked git worktrees get symlinks into
+  the main checkout's local docs so every worktree sees one queue. The archive
+  ledger `.workflow/done/.ledger` replaces HEAD comparisons for new-archive
+  judgement; switching a project to local mode seeds it from existing archives.
+  `validate --staged` errors on staged paths outside the shared set; `doctor`
+  cross-checks ignore/tracking drift in both modes.
+- **CLI additions and fixes**:
+  - `workflow task show <task>` — read-only: resolved path, fields, Status, proof
+    lines, and the problems `task archive` would report now.
+  - `--format json` on `task archive` and `task land`: one JSON object on stdout,
+    exit codes unchanged. `task land` runs `git merge --abort` when the merge fails
+    and tells you to merge the target into the task branch, rerun Check, and retry.
+  - Optional `Executor:` task field (who or what runs the task), shown in
+    `workflow next` text and JSON output.
+  - `Review:` base SHAs must be 7–40 hex and resolve to a commit (warning for
+    existing archives, error for open tasks and new archives); proof-gate error
+    messages carry a passing example in their fix line.
+  - `next` deduplicates in-progress checklist-complete tasks, collapses non-task
+    files under `tasks/` into one warning, counts the actually changed files of
+    active task branches in file-overlap warnings, and prints one line when archived
+    tasks lack proof records. `validate --audit` applies the `## Progress` size
+    warnings to done/ tasks. When the project's CLI is a minor version or more
+    behind, `validate`/`next` end with an upgrade warning, and `update` crossing a
+    minor version runs `validate --audit` afterwards with a one-line violation count.
+  - `task archive` refuses an open task whose last `Review:` is `blocked` and names
+    the paths forward (fix and re-review, `Review: waived`, or `Status: blocked`
+    plus `## Blocked` and a `flow-break` amend).
+- **Rules and skills**:
+  - `flow-break` runs each new task's Check on the base commit and records the
+    outcome next to it (`(on base: passes | fails at …)`); generated artefacts
+    (dist, bundles, locale files) route to a single owner task; when one task
+    `Delivers` what another wires up, the consumer's checklist names it
+    (`- [ ] wire <deliverable> from NN`) and `flow-close` checks every `Delivers`
+    has a consumer.
+  - Pre-existing failure claims are valid only when reproduced on a clean checkout
+    of the merge-base, with the command and receipt recorded (`CONVENTIONS §6`).
+  - Archive hygiene: before archiving, collapse `## Progress` to proof lines, root
+    cause, and one line per review round; full reports go to the Evidence directory
+    and `Review:` lines cite Evidence paths, never session URLs or machine-local
+    absolute paths (`CONVENTIONS §2.1`).
+  - `flow-close` closeout's Shipped section carries one line per task (ref, Check
+    result, Review outcome, base SHA); with 2+ reworked tasks or efforts with more
+    than 2 review rounds it drafts a retro entry instead of a one-line suggestion.
+  - Before recording a user correction or objection in `decisions.md`, restate it
+    and get confirmation (`CONVENTIONS §1`).
+  - `STYLE.md`: reports follow the language of the user's latest message even after
+    long tool runs; product-facing docs carry no defensive caveats, rotting pinned
+    versions, or unrequested implementation detail.
+  - Agents put scratch output in the Evidence directory, never at the repo root.
+
 ## 2.12.0
 
 ### Upgrade

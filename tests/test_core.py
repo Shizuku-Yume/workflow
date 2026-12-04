@@ -68,6 +68,11 @@ class Project(object):
         self.last = proc
         return json.loads(proc.stdout)
 
+    def head(self):
+        import subprocess as sp
+        return sp.run(["git", "-C", self.root, "rev-parse", "HEAD"],
+                      stdout=sp.PIPE, universal_newlines=True).stdout.strip()
+
     def close(self):
         shutil.rmtree(self.root, ignore_errors=True)
 
@@ -93,6 +98,21 @@ class Base(unittest.TestCase):
 
     def messages(self, data, severity=None):
         return [i["message"] for i in data["issues"] if severity in (None, i["severity"])]
+
+
+    def fix_review_shas(self):
+        """Rewrite fictional 'base abcdef' review lines to cite HEAD (C4)."""
+        head = self.head_short("")
+        for dirpath, _dirs, files in os.walk(os.path.join(self.p.root, ".workflow")):
+            for name in files:
+                if not name.endswith(".md"):
+                    continue
+                path = os.path.join(dirpath, name)
+                with open(path) as fh:
+                    content = fh.read()
+                if "base abcdef" in content:
+                    with open(path, "w") as fh:
+                        fh.write(content.replace("base abcdef", "base " + head))
 
     def assertIssue(self, data, fragment, severity="ERROR"):
         found = [m for m in self.messages(data, severity) if fragment in m]
@@ -1534,16 +1554,18 @@ class NextTests(Base):
                           extra="**Status:** active\n- [x] one\n"))
         data = self.p.next()
         self.assertEqual(data["unarchived"],
-                         [{"task": "core/01", "title": "Done"},
-                          {"task": "core/04", "title": "Started"}])
+                         [{"task": "core/01", "title": "Done", "status": None},
+                          {"task": "core/04", "title": "Started", "status": "active"}])
         ready_refs = [t["task"] for t in data["ready_tasks"]]
         self.assertEqual(ready_refs, ["core/02", "core/03"])
         self.assertNotIn("core/01", ready_refs)
         self.assertNotIn("core/04", ready_refs)
-        self.assertEqual([t["task"] for t in data["in_progress"]], ["core/04"])
+        # The in-progress complete task is listed once, under unarchived.
+        self.assertEqual(data["in_progress"], [])
         text = self.p.run("next", "--no-color").stdout
         self.assertIn("Checklist complete, not archived "
                       "(record proof, then workflow task archive):\n  core/01 Done", text)
+        self.assertIn("core/04 Started (in progress, this working tree)", text)
         brief = self.p.run("next", "--brief", "--no-color").stdout
         self.assertIn("Unarchived: core/01, core/04", brief)
         scoped = json.loads(self.p.run("next", "--effort", "core", "--format", "json").stdout)
@@ -1871,6 +1893,7 @@ class TaskLifecycleTests(Base):
                          "**Check:** echo ok\n**Status:** active\n\n- [x] done\n\n"
                          "## Progress\n\nCheck after: passed\nReview: pass (base abcdef)\n"
                          % number)
+        self.fix_review_shas()
         proc2 = self.p.run("task", "archive", "core/02")
         self.assertEqual(proc2.returncode, 0, proc2.stderr)
         self.assertNotIn("flow-close", proc2.stdout)
@@ -2465,6 +2488,7 @@ class TaskLifecycleTests(Base):
         )
         self.p.write(".workflow/tasks/core/01-first.md", t1)
         self.p.write(".workflow/tasks/core/02-second.md", t2)
+        self.fix_review_shas()
         self.commit_all("plan")
 
         outside = tempfile.mkdtemp(prefix="wf-land-")
@@ -2602,6 +2626,280 @@ class PerformanceTests(Base):
         self.assertEqual(proc.returncode, 0, proc.stderr)
         self.assertLess(elapsed, 2.0, "next with 200 branches took %.2fs" % elapsed)
         self.assertEqual([t["task"] for t in json.loads(proc.stdout)["ready_tasks"]], ["core/02"])
+
+
+
+
+class LocalDocsModeTests(Base):
+    """A/C: local docs mode, ledger, json output, task show, executor, SHA rules."""
+
+    def local_standards(self):
+        self.p.write(".workflow/standards.md",
+                     "# Standards\n\n## Branches and landing\n\nDocs: local\n")
+
+    def test_manual_done_entry_without_ledger_errors(self):
+        self.local_standards()
+        self.p.write(".workflow/done/core/01-a.md",
+                     task("01", "A", "core", extra="## Progress\n\nCheck after: ok\n"))
+        self.commit_all("x")
+        code, data = self.p.validate()
+        done_errs = [i for i in data["issues"]
+                     if i["file"].startswith(".workflow/done/") and i["severity"] == "ERROR"]
+        self.assertTrue(done_errs, "un-ledgered manual archive must error: %s" % (data["issues"],))
+
+    def test_ledgered_archive_is_silent(self):
+        self.local_standards()
+        self.commit_all("initial")
+        head = self.head_short()
+        self.p.write(".workflow/tasks/core/01-a.md",
+                     task("01", "A", "core", extra="**Status:** active\n**Base commit:** %s\n- [x] one\n"
+                          "## Progress\n\nCheck after: ok\nReview: pass (base %s, reviewer oracle)\n"
+                          % (self.p.head(), head)))
+        out = self.p.run("task", "archive", "core/01")
+        self.assertEqual(out.returncode, 0, out.stderr)
+        ledger = os.path.join(self.p.root, ".workflow", "done", ".ledger")
+        self.assertTrue(os.path.isfile(ledger))
+        code, data = self.p.validate()
+        done_errs = [i for i in data["issues"]
+                     if i["file"].startswith(".workflow/done/") and i["severity"] == "ERROR"]
+        self.assertEqual(done_errs, [])
+
+    def test_seed_ledger_grandfathers(self):
+        self.local_standards()
+        self.p.write(".workflow/done/core/01-a.md",
+                     task("01", "A", "core", extra="## Progress\n\nCheck after: ok\n"))
+        self.commit_all("x")
+        out = self.p.run("seed-ledger")
+        self.assertEqual(out.returncode, 0)
+        code, data = self.p.validate()
+        done_errs = [i for i in data["issues"]
+                     if i["file"].startswith(".workflow/done/") and i["severity"] == "ERROR"]
+        self.assertEqual(done_errs, [])
+
+    def test_archive_json_output(self):
+        self.commit_all("initial")
+        head = self.head_short()
+        self.p.write(".workflow/tasks/core/01-a.md",
+                     task("01", "A", "core", extra="**Status:** active\n**Base commit:** %s\n- [x] one\n"
+                          "## Progress\n\nCheck after: ok\nReview: pass (base %s, reviewer oracle)\n"
+                          % (self.p.head(), head)))
+        out = self.p.run("task", "archive", "core/01", "--format", "json")
+        self.assertEqual(out.returncode, 0, out.stderr)
+        obj = json.loads(out.stdout.strip().splitlines()[-1])
+        self.assertTrue(obj["ok"])
+        self.assertEqual(obj["action"], "archive")
+        self.assertEqual(obj["task"], "core/01")
+
+    def test_archive_json_failure_problems(self):
+        self.commit_all("initial")
+        self.p.write(".workflow/tasks/core/01-a.md", task("01", "A", "core"))
+        out = self.p.run("task", "archive", "core/01", "--format", "json")
+        self.assertEqual(out.returncode, 1)
+        obj = json.loads(out.stdout.strip().splitlines()[-1])
+        self.assertFalse(obj["ok"])
+        self.assertTrue(obj["problems"])
+
+    def test_blocked_review_archive_refuses_with_path_forward(self):
+        self.commit_all("initial")
+        head = self.head_short()
+        self.p.write(".workflow/tasks/core/01-a.md",
+                     task("01", "A", "core", extra="**Status:** active\n**Base commit:** %s\n- [x] one\n"
+                          "## Progress\n\nCheck after: ok\nReview: blocked (base %s)\n"
+                          % (self.p.head(), head)))
+        out = self.p.run("task", "archive", "core/01")
+        self.assertEqual(out.returncode, 1)
+        self.assertIn("waived", out.stderr)
+        self.assertIn("flow-break", out.stderr)
+
+    def test_open_blocked_task_is_not_a_validate_error(self):
+        self.commit_all("initial")
+        head = self.head_short()
+        self.p.write(".workflow/tasks/core/01-a.md",
+                     task("01", "A", "core", extra="**Status:** blocked\n**Base commit:** %s\n"
+                          "## Progress\n\nReview: blocked (base %s)\n"
+                          % (self.p.head(), head)))
+        code, data = self.p.validate()
+        blocked_errs = [i for i in data["issues"]
+                        if "blocked" in i["message"].lower() and i["severity"] == "ERROR"]
+        self.assertEqual(blocked_errs, [])
+
+    def test_task_show_open(self):
+        self.commit_all("initial")
+        self.p.write(".workflow/tasks/core/01-a.md",
+                     task("01", "A", "core", extra="**Status:** active\n- [x] one\n"
+                          "## Progress\n\nCheck after: ok\n"))
+        out = self.p.run("task", "show", "core/01")
+        self.assertEqual(out.returncode, 0, out.stderr)
+        self.assertIn("01-a.md", out.stdout)
+        self.assertIn("archive would", out.stdout)
+
+    def test_task_show_json(self):
+        self.commit_all("initial")
+        self.p.write(".workflow/tasks/core/01-a.md", task("01", "A", "core"))
+        out = self.p.run("task", "show", "core/01", "--format", "json")
+        self.assertEqual(out.returncode, 0, out.stderr)
+        obj = json.loads(out.stdout)
+        self.assertEqual(obj["task"], "core/01")
+        self.assertIn("problems", obj)
+
+    def test_executor_in_next_json(self):
+        self.p.write(".workflow/tasks/core/01-a.md",
+                     task("01", "A", "core", extra="**Executor:** paid-runner\n"))
+        data = self.p.next()
+        self.assertEqual(data["ready_tasks"][0].get("executor"), "paid-runner")
+
+    def test_executor_in_next_text(self):
+        self.p.write(".workflow/tasks/core/01-a.md",
+                     task("01", "A", "core", extra="**Executor:** paid-runner\n"))
+        text = self.p.run("next", "--no-color").stdout
+        self.assertIn("Executor: paid-runner", text)
+
+    def test_review_sha_hex_validated(self):
+        self.p.write(".workflow/tasks/core/01-a.md",
+                     task("01", "A", "core", extra="## Progress\n\nReview: pass (base zzzzzzz)\n"))
+        code, data = self.p.validate()
+        msgs = self.messages(data)
+        self.assertTrue(any("hex" in m or "sha" in m.lower() for m in msgs), msgs)
+
+    def test_review_sha_must_resolve(self):
+        self.commit_all("initial")
+        self.p.write(".workflow/tasks/core/01-a.md",
+                     task("01", "A", "core", extra="## Progress\n\nReview: pass (base deadbeef)\n"))
+        code, data = self.p.validate()
+        msgs = self.messages(data)
+        self.assertTrue(any("resolve" in m or "no commit" in m.lower() or "unknown" in m.lower()
+                            for m in msgs), msgs)
+
+    def test_local_mode_no_branch_doc_scanning(self):
+        self.local_standards()
+        self.commit_all("initial")
+        self.p.write(".workflow/tasks/core/01-a.md", task("01", "A", "core"))
+        self.git("checkout", "-b", "core/01-x")
+        self.p.write(".workflow/tasks/core/02-b.md", task("02", "B", "core"))
+        self.commit_all("branch task")
+        # remove the file from disk so it exists only in the branch tree
+        os.unlink(os.path.join(self.p.root, ".workflow/tasks/core/02-b.md"))
+        self.git("checkout", "master") if self.git_branch() == "core/01-x" else None
+        data = self.p.next()
+        refs = [t["task"] for t in data["ready_tasks"]]
+        self.assertNotIn("core/02", refs)
+
+    def git_branch(self):
+        import subprocess as sp
+        return sp.run(["git", "-C", self.p.root, "branch", "--show-current"],
+                      stdout=sp.PIPE, universal_newlines=True).stdout.strip()
+
+
+
+
+class OracleReviewFixTests(Base):
+    """Regression tests for the oracle review of 2.13.0."""
+
+    def local_standards(self):
+        self.p.write(".workflow/standards.md",
+                     "# Standards\n\n## Branches and landing\n\nDocs: local\n")
+
+    def test_shared_set_symlink_into_main_rejected(self):
+        # Issue 1: a symlinked shared-set path (bin/) pointing into the main
+        # checkout must not pass path-safety in a real linked worktree.
+        self.local_standards()
+        self.commit_all("initial")
+        import importlib.util
+        spec = importlib.util.spec_from_file_location("core", CORE)
+        core = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(core)
+        wt = self.p.root + "_wt"
+        self.git("worktree", "add", "-q", "-b", "wtbranch", wt)
+        try:
+            evil = os.path.join(wt, ".workflow", "bin")
+            if os.path.lexists(evil):
+                if os.path.isdir(evil) and not os.path.islink(evil):
+                    shutil.rmtree(evil)
+                else:
+                    os.unlink(evil)
+            os.symlink(os.path.join(self.p.root, ".workflow", "bin"), evil)
+            probe = os.path.join(evil, "workflow-core.py")
+            self.assertFalse(core.is_safe_path(probe, wt),
+                             "shared-set bin/ must never resolve into the main checkout")
+            # A docs entry (tasks/) for contrast still passes.
+            tasks_link = os.path.join(wt, ".workflow", "tasks")
+            if not os.path.lexists(tasks_link):
+                os.symlink(os.path.join(self.p.root, ".workflow", "tasks"), tasks_link)
+            probe_docs = os.path.join(tasks_link, "whatever.md")
+            self.assertTrue(core.is_safe_path(probe_docs, wt))
+        finally:
+            if os.path.islink(os.path.join(wt, ".workflow", "bin")):
+                os.unlink(os.path.join(wt, ".workflow", "bin"))
+            self.git("worktree", "remove", "--force", wt)
+            self.git("branch", "-D", "wtbranch")
+
+    def test_docs_symlink_into_main_accepted_in_worktree(self):
+        # Issue 1 positive control: docs entries (tasks/) in a real linked
+        # worktree still pass path-safety in local mode.
+        self.local_standards()
+        self.commit_all("initial")
+        wt = self.p.root + "_wt"
+        self.git("worktree", "add", "-q", "-b", "wtbranch", wt)
+        try:
+            out = subprocess.run([sys.executable, CORE, "next", "--format", "json"],
+                                 cwd=wt, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                 universal_newlines=True)
+            self.assertEqual(out.returncode, 0, out.stderr)
+            link = os.path.join(wt, ".workflow", "tasks")
+            self.assertTrue(os.path.islink(link), "share_local_docs should symlink tasks/")
+        finally:
+            self.git("worktree", "remove", "--force", wt)
+            self.git("branch", "-D", "wtbranch")
+
+    def test_land_no_fallback_to_unrelated_branch(self):
+        # Issue 2: in local mode land must not treat an unrelated non-main
+        # current branch as the task source.
+        self.local_standards()
+        self.commit_all("initial")
+        head = self.head_short()
+        full = subprocess.run(["git", "-C", self.p.root, "rev-parse", "HEAD"],
+                              stdout=subprocess.PIPE, universal_newlines=True).stdout.strip()
+        self.p.write(".workflow/specs/core.md", "# Spec: core\n\n**Status:** in progress\n")
+        self.p.write(".workflow/tasks/core/01-a.md",
+                     task("01", "A", "core", extra="**Status:** active\n**Base commit:** %s\n- [x] one\n"
+                          "## Progress\n\nCheck after: ok\nReview: pass (base %s, reviewer oracle)\n"
+                          % (full, head)))
+        out = self.p.run("task", "archive", "core/01")
+        self.assertEqual(out.returncode, 0, out.stderr)
+        self.commit_all("archive")
+        # No task branch exists; current branch is unrelated feature work.
+        self.git("checkout", "-b", "unrelated-feature")
+        out = self.p.run("task", "land", "core/01")
+        self.assertEqual(out.returncode, 1)
+        self.assertIn("no task branch", out.stderr)
+
+    def test_ledger_hash_mismatch_rejudged(self):
+        # Issue 4: a ledgered archive whose content changed after archiving is
+        # judged like a new archive.
+        self.local_standards()
+        self.commit_all("initial")
+        head = self.head_short()
+        full = subprocess.run(["git", "-C", self.p.root, "rev-parse", "HEAD"],
+                              stdout=subprocess.PIPE, universal_newlines=True).stdout.strip()
+        self.p.write(".workflow/specs/core.md", "# Spec: core\n\n**Status:** in progress\n")
+        self.p.write(".workflow/tasks/core/01-a.md",
+                     task("01", "A", "core", extra="**Status:** active\n**Base commit:** %s\n- [x] one\n"
+                          "## Progress\n\nCheck after: ok\nReview: pass (base %s, reviewer oracle)\n"
+                          % (full, head)))
+        out = self.p.run("task", "archive", "core/01")
+        self.assertEqual(out.returncode, 0, out.stderr)
+        code, data = self.p.validate()
+        done_errs = [i for i in data["issues"]
+                     if i["file"].startswith(".workflow/done/") and i["severity"] == "ERROR"]
+        self.assertEqual(done_errs, [])
+        # Edit the archived file after the fact: the hash no longer matches.
+        archived = os.path.join(self.p.root, ".workflow", "done", "core", "01-a.md")
+        with open(archived, "a") as fh:
+            fh.write("\n**Status:** active\n")
+        code, data = self.p.validate()
+        done_errs = [i for i in data["issues"]
+                     if i["file"].startswith(".workflow/done/") and i["severity"] == "ERROR"]
+        self.assertTrue(done_errs, "edited ledgered archive must be re-judged")
 
 
 if __name__ == "__main__":

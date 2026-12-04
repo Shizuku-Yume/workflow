@@ -17,6 +17,8 @@ Fill this in at project setup and keep it under one screen. Delete lines that do
 
 Real path: <TODO: how to exercise the app or CLI end to end>
 Evidence: <TODO: directory for check logs, screenshots, and receipts cited by `Check after`>
+Gates: <TODO: project-wide check commands every task passes before landing: lint, type-check per target, dead-code — delete this line if none>
+Design: <TODO: design-system sources for UI work: tokens, component library, accepted screens — delete this line if the project has no UI>
 
 ## Layout
 
@@ -35,5 +37,6 @@ Landing: <TODO: direct | local-merge | pr>
 See CONVENTIONS §7. Name the main branch here if it is not `main` or `master`.
 
 Worktrees: <TODO: worktree root, default `.workflow/worktrees/` — delete this line if the default fits>
+Docs: <TODO: tracked | local — `local` keeps specs, tasks, done, and research out of git and shares them across worktrees; delete this line for tracked>
 
 Shared resources: <TODO: one line per thing only one task can use at a time, with how to claim and release it — delete this line if none>
