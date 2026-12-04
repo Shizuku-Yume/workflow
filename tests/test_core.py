@@ -2774,12 +2774,13 @@ class LocalDocsModeTests(Base):
         self.local_standards()
         self.commit_all("initial")
         self.p.write(".workflow/tasks/core/01-a.md", task("01", "A", "core"))
+        start = self.git_branch()
         self.git("checkout", "-b", "core/01-x")
         self.p.write(".workflow/tasks/core/02-b.md", task("02", "B", "core"))
         self.commit_all("branch task")
         # remove the file from disk so it exists only in the branch tree
         os.unlink(os.path.join(self.p.root, ".workflow/tasks/core/02-b.md"))
-        self.git("checkout", "master") if self.git_branch() == "core/01-x" else None
+        self.git("checkout", start)
         data = self.p.next()
         refs = [t["task"] for t in data["ready_tasks"]]
         self.assertNotIn("core/02", refs)
