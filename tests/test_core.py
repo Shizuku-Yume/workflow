@@ -131,6 +131,12 @@ class ValidateTests(Base):
         self.assertEqual(text.returncode, 0)
         self.assertIn("Workflow is valid (2 task files).", text.stdout)
 
+    def test_missing_tasks_dir_is_quiet(self):
+        os.rmdir(os.path.join(self.p.root, ".workflow", "tasks"))
+        self.p.write(".workflow/done/core/01-start.md", task("01", "Start", "core"))
+        code, data = self.p.validate()
+        self.assertEqual((code, data["warnings"], data["errors"]), (0, 0, 0), data["issues"])
+
     def test_required_fields(self):
         self.p.write(".workflow/tasks/core/01-bare.md", "Some prose without fields.\n")
         code, data = self.p.validate()

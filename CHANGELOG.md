@@ -3,6 +3,27 @@
 What changed in each version and what an existing project has to do about it.
 Usage lives in the README and in `--help`.
 
+## 2.13.1
+
+### Upgrade
+
+Run `npm install --global @shizuku-yume/workflow`, then `workflow update` on the main
+branch and commit the refreshed shared files.
+
+### Changes
+
+- **Leave no leftovers (`CONVENTIONS §8`, `flow-implement`, `flow-verify`, `flow-close`,
+  `AGENTS.md`)**: tests, scripts, and checks remove the temp directories, files,
+  processes, and ports they create, in teardown that also runs on failure; keeping
+  scratch needs an explicit opt-in that prints the path. Every task ends by checking
+  the system temp directory, the home directory, and the repo root for what its runs
+  left, fixing the leaking code, and deleting what the project created. The review
+  brief flags leaking tests, and `flow-close` sweeps the effort's worktrees, branches,
+  and leftovers.
+- **`validate`**: a missing `.workflow/tasks/` directory is a normal state (git drops
+  empty directories; `task archive` removes emptied ones) and no longer warns on every
+  commit.
+
 ## 2.13.0
 
 ### Upgrade
