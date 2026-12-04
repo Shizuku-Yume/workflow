@@ -2919,6 +2919,27 @@ EOF
   fi
   git -C "$repo" rm -qf --cached ".workflow/specs/core.md" >/dev/null 2>&1 || true
 
+  # The hook judges only what a local-mode commit carries: a broken local card
+  # (another task's live work) fails validate but never blocks a code commit,
+  # while a force-added local doc does.
+  mkdir -p "$repo/.workflow/tasks/core"
+  printf '# 09: Broken\n\n**Effort:** core\n**Blocked by:** None\n**Check:** echo ok\n**Status:** done\n' \
+    > "$repo/.workflow/tasks/core/09-broken.md"
+  if ! (cd "$repo" && "$WORKFLOW" validate >/dev/null 2>&1) &&
+     (cd "$repo" && "$WORKFLOW" validate --staged >/dev/null 2>&1); then
+    pass "local-mode hook ignores live local docs that validate rejects"
+  else
+    fail "local-mode validate --staged should pass while plain validate fails on a broken local card"
+  fi
+  git -C "$repo" add -f ".workflow/tasks/core/09-broken.md" >/dev/null 2>&1
+  if ! (cd "$repo" && "$WORKFLOW" validate --staged >/dev/null 2>&1); then
+    pass "local-mode hook still blocks a force-added local doc"
+  else
+    fail "local-mode validate --staged should block a staged local doc"
+  fi
+  git -C "$repo" rm -qf --cached ".workflow/tasks/core/09-broken.md" >/dev/null 2>&1 || true
+  rm -f "$repo/.workflow/tasks/core/09-broken.md"
+
   local repo2="$TMPDIR/repo_localdocs_switch"
   setup_repo "$repo2"
   mkdir -p "$repo2/.workflow/done/core"
