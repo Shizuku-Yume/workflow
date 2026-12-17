@@ -32,7 +32,7 @@ import subprocess
 import sys
 import tempfile
 
-VERSION = "2.13.2"
+VERSION = "2.14.0"
 KNOWN_FIELDS = {
     "task", "effort", "task type", "base commit", "base branch", "delivers", "blocked by",
     "files", "read first", "check", "covers", "question", "time box", "priority",

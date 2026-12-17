@@ -12,6 +12,7 @@ Settle open product and design choices with the user before any spec or task is 
 ## 1. Find what is actually open
 
 Read the relevant code, tests, configs, and `.workflow/decisions.md` first; never ask for facts the repo answers (CONVENTIONS §1). If `.workflow/research/<slug>.md` exists for this topic, resume from it. While reading `decisions.md`, treat a request that meets a recorded `Revisit when` condition as reopening that decision: raise it as a question.
+If the problem shape is unclear rather than the product choice, invoke `flow-reframe` explicitly first. Once the problem is named, use this skill for the user-owned flow, failure, state, and non-goal decisions.
 
 Look for open choices in four areas:
 1. **User flow:** how the feature is triggered and used.

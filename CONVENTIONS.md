@@ -68,11 +68,13 @@ Size by blast radius and ease of revert, after reading the direct callers:
 - **Small change or bugfix:** edit, run tests and a real-path check, then commit (§6 for bugs, `oracle` review at trust boundaries, §5). No task file and no `flow-verify`. Log in `decisions.md` only if a temporary shortcut was taken; open a `bugfix` task if the root cause remains.
 - **1–3 clear tasks:** `flow-break` → `flow-implement`. No spec and no `flow-close`.
 - **Multi-task or contract/schema/boundary change:** `flow-spec` → `flow-break` → `flow-implement` → `flow-close`.
-- **Unclear scope or open trade-offs (any size):** run `flow-grill` first, then follow the matching path above.
+- **New substantive request:** apply `flow-sharpen` once before sizing; it adds only implementation-relevant depth and does not expand scope. Invoke `flow-reframe` explicitly only when the problem itself is unnamed or competing technical interpretations remain.
 
 | Situation | Skill |
 |-----------|-------|
 | Start, resume, or lost context | `flow-start` |
+| New substantive request | `flow-sharpen` (automatic) |
+| Unnamed or competing problem shape | `flow-reframe` (explicit) |
 | Unclear requirements or open trade-offs | `flow-grill` |
 | Multi-task design settled; needs a spec | `flow-spec` |
 | Clear scope or settled spec; needs task files | `flow-break` |

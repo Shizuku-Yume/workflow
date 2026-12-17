@@ -3,6 +3,20 @@
 What changed in each version and what an existing project has to do about it.
 Usage lives in the README and in `--help`.
 
+## 2.14.0
+
+### Upgrade
+
+Run `npm install --global @shizuku-yume/workflow`, then `workflow update` on the main
+branch and commit the refreshed skills and shared files.
+
+### Changes
+
+- **Task framing skills (`flow-sharpen`, `flow-reframe`)**: new substantive requests
+  automatically receive a compact professional framing pass without scope expansion.
+  Ambiguous problem shapes can be explicitly reframed with verified domain terms before
+  `flow-grill`; existing tasks with a settled brief do not repeat either pass.
+
 ## 2.13.2
 
 ### Upgrade

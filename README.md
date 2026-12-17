@@ -25,11 +25,11 @@
 2. **明确的 1–3 个任务**：`flow-break` 拆任务卡 → `flow-implement` 完成并归档。不写 Spec，不走 `flow-close`。
 3. **多任务复杂功能 / 涉及接口或数据结构变更**：`flow-spec` → `flow-break` → `flow-implement` → `flow-close`。
 
-**需求或方案未定时**（无论规模大小），先运行 `flow-grill` 理清取舍，再进入上面对应的路径；需要跨会话摸索的未知问题记入 `research/<slug>.md`，未决项以 `- [ ]` 列在 `## Open questions` 下，`workflow next` 会持续提示。
+每个新的非平凡请求先由 `flow-sharpen` 自动深化一次；如果问题本身叫不清或存在多种技术解释，再显式运行 `flow-reframe`。需求或方案仍未定时进入 `flow-grill`，之后进入上面对应的路径；需要跨会话摸索的未知问题记入 `research/<slug>.md`，未决项以 `- [ ]` 列在 `## Open questions` 下，`workflow next` 会持续提示。
 
 ---
 
-## 9 个工作流技能（Skills）
+## 11 个工作流技能（Skills）
 
 日常开发大部分时候只用到 2–4 个技能。技能分为**日常主流程**与**按需辅助**两类：
 
@@ -38,6 +38,7 @@
 | 技能 | 适用场景 | 作用 |
 | :--- | :--- | :--- |
 | `flow-start` | 新开会话 / 恢复工作 / 不确定下一步干什么 | 读取项目标准与任务队列，给出下一步建议或推进任务。 |
+| `flow-sharpen` | 新的非平凡请求 | 自动补齐专业工作、原始证据、方法与验收证据，不扩大范围，然后继续正常路由。 |
 | `flow-grill` | 需求未定 / 新功能起步 | 查清代码现状与需求取舍。方案明确后转入 `flow-spec` 或 `flow-break`；需跨会话摸索的记入 `research/<slug>.md`，未决项以 `- [ ]` 留在 `## Open questions` 下。 |
 | `flow-spec` | 方案未定 / 多任务复杂功能 | 将确认的设计整理为精简技术方案（`specs/<effort>.md`）；1–3 个明确任务直接跳过。 |
 | `flow-break` | 拆解可执行任务卡 | 把技术方案或明确需求拆为带依赖（`Blocked by`）和验证命令（`Check`）的任务卡片。 |
@@ -48,6 +49,7 @@
 
 | 技能 | 适用场景 | 作用 |
 | :--- | :--- | :--- |
+| `flow-reframe` | 问题无法命名 / 存在多种技术解释 | 用经过核实的专业术语重新定义问题，再交回 `flow-grill` 或正常流程；仅显式调用。 |
 | `flow-close` | 技术方案（Spec）整组收尾验收 | 在真实交付构建上跑通 Spec 检查与主流程，先补审标记为 `Review: skipped` 的任务，经用户确认后写 closeout（列出 `Check waived` 与 `Review: skipped|waived` 的任务）并归档。 |
 | `flow-retro` | 会话卡壳 / 协作摩擦复盘 | 复盘会话卡壳与协作摩擦，提炼为自动化检查、规则精简或配置补充（需用户同意）。 |
 | `flow-architect` | 改动阻力大 / 排查技术债 | 排查高频修改模块中的冗余、死代码与过度封装，整理并跟踪可执行清理项。 |

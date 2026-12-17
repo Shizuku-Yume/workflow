@@ -19,6 +19,8 @@ Skip mid-session when context is already loaded and the next step is clear.
 
 Run `git status --short` and `.workflow/bin/workflow next --no-color` (`git fetch -q` first under `Landing: pr`; `workflow -C <path> next` works from another directory). `next` reports paused, blocked, and ready tasks; tasks or efforts waiting on upstream dependencies (`Blocked by`); research notes with open questions; finished-but-unarchived tasks; efforts ready to close; specs without tasks; stale worktrees; and efforts integrating on another branch (naming any checked-out worktrees so `workflow -C <path> next` can inspect the integration queue). Name the branch if you are not on the main branch. Also note `fix-now` entries in `.workflow/technical-debt.md`.
 
+Before sizing a new substantive request, apply `flow-sharpen` once. If it finds that the problem itself is unnamed or has competing technical interpretations, explicitly invoke `flow-reframe`; do not repeat either pass when the current task or spec already contains the same sharpened brief.
+
 ## 3. Route
 
 - **User only asked what to do next:** name one step and stop. Order: resume `paused` → amend `blocked` (`flow-break`) → archive a finished task (`workflow task archive`) → `flow-close` an effort ready to close → continue an open research note (`flow-grill`) → `flow-break` a spec without tasks → `flow-implement` a ready task. Remove stale worktrees `next` lists (`git worktree remove <path>`).

@@ -25,11 +25,11 @@ Pick the shortest path for the size and clarity of the change:
 2. **1–3 clear tasks**: `flow-break` writes task cards → `flow-implement` builds and archives them. No spec, no `flow-close`.
 3. **Multi-task feature or contract/schema change**: `flow-spec` → `flow-break` → `flow-implement` → `flow-close`.
 
-**When scope or design is unsettled** (regardless of size), run `flow-grill` first to clarify trade-offs, then take the matching path above. Record unknowns that require multi-session exploration in `research/<slug>.md`, with unresolved items as `- [ ]` under `## Open questions`; `workflow next` lists notes that still have some.
+Every new substantive request runs through `flow-sharpen` once automatically. Invoke `flow-reframe` explicitly only when the problem itself is unnamed or has competing technical interpretations. If requirements or design remain unsettled, continue with `flow-grill`, then take the matching path above. Record unknowns that require multi-session exploration in `research/<slug>.md`, with unresolved items as `- [ ]` under `## Open questions`; `workflow next` lists notes that still have some.
 
 ---
 
-## The 9 Workflow Skills
+## The 11 Workflow Skills
 
 Most days only require 2–4 skills. The toolkit divides skills into **daily core skills** and **on-demand supporting skills**:
 
@@ -38,6 +38,7 @@ Most days only require 2–4 skills. The toolkit divides skills into **daily cor
 | Skill | When to Use | What It Does |
 | :--- | :--- | :--- |
 | `flow-start` | Session start / resuming / unsure what's next | Loads project standards, inspects queue state, and recommends or resumes the next step. |
+| `flow-sharpen` | New substantive request | Deepens the brief with professional work, raw evidence, methods, experiments, and proof without expanding scope, then returns to normal routing. |
 | `flow-grill` | Unclear requirements / open scope | Clarifies requirements and trade-offs against code facts. Moves directly to `flow-spec` or `flow-break` once settled, or saves a `research/<slug>.md` note with open items as `- [ ]` under `## Open questions`. |
 | `flow-spec` | Unsettled architecture / complex multi-task effort | Writes a concise technical spec (`specs/<effort>.md`); skipped for 1–3 clear tasks. |
 | `flow-break` | Splitting scope into tasks | Breaks specs or clear goals into task files with `Blocked by` dependencies and runnable `Check` commands. |
@@ -48,6 +49,7 @@ Most days only require 2–4 skills. The toolkit divides skills into **daily cor
 
 | Skill | When to Use | What It Does |
 | :--- | :--- | :--- |
+| `flow-reframe` | The problem is unnamed / has competing technical interpretations | Rewrites the problem with verified expert terms, then hands back to `flow-grill` or the normal path; explicit invocation only. |
 | `flow-close` | Wrapping up a spec effort | Runs all spec checks and the main flow on the delivery build, reviews any task marked `Review: skipped`, records acceptance upon user sign-off in a closeout that lists tasks with `Check waived` or `Review: skipped|waived`, and marks the spec done. |
 | `flow-retro` | Rough session / workflow friction | Reviews session friction and proposes concrete automated checks, layout notes, or rule reductions (requires user approval). |
 | `flow-architect` | High change friction / technical debt | Audits high-friction modules for duplication, dead code, and leaky abstractions, tracking actionable cleanup tasks. |

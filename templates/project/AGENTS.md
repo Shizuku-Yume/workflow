@@ -10,7 +10,7 @@ Precedence: user instruction → `standards.md` and repo conventions → `CONVEN
 - **Small change or bugfix:** edit, run tests and real path, commit. No task file, no `flow-verify`.
 - **1–3 clear tasks:** `flow-break` → `flow-implement`. No spec, no `flow-close`.
 - **Multi-task or boundary change:** `flow-spec` → `flow-break` → `flow-implement` → `flow-close`.
-- **Unclear scope or trade-offs:** run `flow-grill` first, then follow the matching path.
+- **New substantive request:** apply `flow-sharpen` once before sizing; use `flow-reframe` only when the problem itself is unnamed or has competing technical interpretations. Then follow the matching path. Do not repeat either pass when the task or spec already contains the same sharpened brief.
 
 ## Rules
 1. Check the repo before asking. Ask only about choices the user owns; pick defaults for reversible details (CONVENTIONS §1).
